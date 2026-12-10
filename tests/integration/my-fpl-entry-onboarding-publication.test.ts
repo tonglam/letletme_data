@@ -1470,3 +1470,85 @@ test('audited deleted-entry correction survives checkpoint failure without chang
       await sql`UPDATE fpl.seasons SET is_current=true WHERE season_id=${row.season_id}`;
   }
 });
+
+test('publishes historical reviews that cross a PostgreSQL cursor batch', async () => {
+  await seedBase();
+  const sql = await getDbClient();
+  const eventId = 2;
+  // 35 squads produce 525 historical rows, with squad 35 split at row 512.
+  const entryIds = Array.from({ length: 35 }, (_, index) => 998_400 + index);
+  const checkedAt = CAPTURE_NOW.toISOString();
+  try {
+    await sql`
+      INSERT INTO fpl.events (season_id, event_id, name, deadline_time, finished, data_checked, data_checked_at)
+      VALUES (${SEASON.seasonId}, ${eventId}, 'Integration GW 2', ${checkedAt}::timestamptz, true, true, ${checkedAt}::timestamptz)
+    `;
+    await sql`
+      UPDATE fpl.events SET finished = true, data_checked = true, data_checked_at = ${checkedAt}::timestamptz
+      WHERE season_id = ${SEASON.seasonId} AND event_id = ${EVENT_ID}
+    `;
+    await sql`
+      INSERT INTO fpl.player_gameweek_stats (season_id, event_id, element_id, minutes, total_points, updated_at)
+      SELECT season_id, ${eventId}, element_id, minutes, total_points, updated_at
+      FROM fpl.player_gameweek_stats WHERE season_id = ${SEASON.seasonId} AND event_id = ${EVENT_ID}
+    `;
+    await sql`
+      INSERT INTO competition.entries (
+        season_id, entry_id, entry_name, player_name, started_event,
+        transfers_synced_through_event_id, transfers_source_checked_at, past_seasons_checked_at, past_seasons_count
+      )
+      SELECT ${SEASON.seasonId}, entry_id, 'Cursor Squad', 'Cursor Manager', 1,
+             ${eventId}, ${checkedAt}::timestamptz, ${checkedAt}::timestamptz, 0
+      FROM unnest(${entryIds}::integer[]) AS entries(entry_id)
+    `;
+    await sql`
+      INSERT INTO competition.entry_event_picks (
+        season_id, entry_id, event_id, position, element_id, multiplier, is_captain, is_vice_captain,
+        source_created_at, source_updated_at, event_team_id
+      )
+      SELECT ${SEASON.seasonId}, entry_id, week, ordinality::smallint, element_id,
+             CASE WHEN ordinality = 1 THEN 2 WHEN ordinality <= 11 THEN 1 ELSE 0 END::smallint,
+             ordinality = 1, ordinality = 2, ${checkedAt}::timestamptz, ${checkedAt}::timestamptz, ${TEAM_ID}
+      FROM unnest(${entryIds}::integer[]) AS entries(entry_id)
+      CROSS JOIN generate_series(${EVENT_ID}::integer, ${eventId}::integer) AS events(week)
+      CROSS JOIN unnest(${PLAYER_IDS}::integer[]) WITH ORDINALITY AS players(element_id, ordinality)
+    `;
+    await sql`
+      INSERT INTO competition.entry_event_results (
+        season_id, entry_id, event_id, event_points, event_net_points, event_rank, overall_points, overall_rank,
+        played_captain_element_id, captain_points, automatic_substitutions, team_value, bank, rich_synced_at, event_picks
+      )
+      SELECT ${SEASON.seasonId}, entry_id, week, 67, 67, 1, 67 * week, 1000, ${PLAYER_IDS[0]}, 2,
+             '[]'::jsonb, 1000, 10, ${checkedAt}::timestamptz, ${JSON.stringify(EVENT_PICKS)}::jsonb
+      FROM unnest(${entryIds}::integer[]) AS entries(entry_id)
+      CROSS JOIN generate_series(${EVENT_ID}::integer, ${eventId}::integer) AS events(week)
+    `;
+    const options = { now: CAPTURE_NOW, snapshotDate: SNAPSHOT_DATE };
+    const snapshot = await captureMyFplSnapshot(SEASON, eventId, 'FINAL', options);
+    expect(snapshot.publication.readyEntryCount).toBe(entryIds.length);
+    const [entry] = await sql<{ timeline: Array<{ eventId: number; status: string }> }[]>`
+      SELECT payload #> '{review,timeline}' AS timeline FROM competition.my_fpl_snapshot_entries
+      WHERE season_id = ${SEASON.seasonId} AND event_id = ${eventId}
+        AND revision = ${snapshot.publication.revision} AND entry_id = ${entryIds.at(-1)!}
+    `;
+    expect(entry.timeline.map(({ eventId, status }) => ({ eventId, status }))).toEqual([
+      { eventId: EVENT_ID, status: 'FINAL' },
+      { eventId, status: 'FINAL' },
+    ]);
+
+    await sql`
+      DELETE FROM competition.entry_event_picks
+      WHERE season_id = ${SEASON.seasonId} AND event_id = ${EVENT_ID} AND entry_id = ${entryIds.at(-1)!}
+    `;
+    await expect(captureMyFplSnapshot(SEASON, eventId, 'FINAL', options)).rejects.toThrow(
+      'review picks are incomplete',
+    );
+  } finally {
+    await sql`DELETE FROM competition.my_fpl_snapshot_publications WHERE season_id = ${SEASON.seasonId} AND event_id = ${eventId}`;
+    await sql`DELETE FROM competition.entry_event_results WHERE season_id = ${SEASON.seasonId} AND entry_id = ANY(${entryIds}::integer[])`;
+    await sql`DELETE FROM competition.entry_event_picks WHERE season_id = ${SEASON.seasonId} AND entry_id = ANY(${entryIds}::integer[])`;
+    await sql`DELETE FROM competition.entries WHERE season_id = ${SEASON.seasonId} AND entry_id = ANY(${entryIds}::integer[])`;
+    await sql`DELETE FROM fpl.player_gameweek_stats WHERE season_id = ${SEASON.seasonId} AND event_id = ${eventId}`;
+    await sql`DELETE FROM fpl.events WHERE season_id = ${SEASON.seasonId} AND event_id = ${eventId}`;
+  }
+});

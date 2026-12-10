@@ -16,7 +16,7 @@ import {
 } from '../domain/my-fpl-manager-review';
 import type { Fixture } from '../types';
 import { getDbClient } from '../db/singleton';
-import { contentHash, postgresJsonbCanonicalJson } from '../utils/content-hash';
+import { contentHash, postgresJsonbContentHash } from '../utils/content-hash';
 import { logInfo, logWarn } from '../utils/logger';
 import {
   buildScoreInputRevision,
@@ -3861,14 +3861,9 @@ async function captureMyFplSnapshotOnce(
             `Entry ${entry.entry_id} final transfer checkpoint is missing or older than data_checked_at for event ${eventId}`,
           );
         }
-        const previous = resultRows
-          .filter(
-            (row) =>
-              row.entry_id === entry.entry_id &&
-              row.event_id >= firstScoringEvent &&
-              row.event_id < eventId,
-          )
-          .at(-1);
+        const previous = resultsByEntry
+          .get(entry.entry_id)
+          ?.findLast((row) => row.event_id < eventId);
         const previousTotal = previous?.overall_points ?? 0;
         const reconciles = current.overall_points === previousTotal + current.event_net_points;
         const acceptsUnrankedFirstEvent = isAuthoritativeUnrankedFirstEventResult({
@@ -4046,7 +4041,7 @@ async function captureMyFplSnapshotOnce(
     `;
     const picksByEntry = groupBy(pickRows, (row) => row.entry_id);
 
-    const historicalReviewPickRows = await tx<PickRow[]>`
+    const historicalReviewPickRows = tx<PickRow[]>`
       SELECT pick.entry_id, pick.event_id, pick.element_id AS element, pick.position,
              player.web_name, team.short_name AS team_short_name,
              team.name AS team_name, player.element_type,
@@ -4081,14 +4076,6 @@ async function captureMyFplSnapshotOnce(
         AND pick.event_id < ${eventId}
       ORDER BY pick.entry_id, pick.event_id, pick.position
     `;
-    const historicalReviewPicksByEntryEvent = new Map<string, PickRow[]>();
-    for (const pick of historicalReviewPickRows) {
-      const key = `${pick.entry_id}:${pick.event_id}`;
-      const rows = historicalReviewPicksByEntryEvent.get(key) ?? [];
-      rows.push(pick);
-      historicalReviewPicksByEntryEvent.set(key, rows);
-    }
-
     if (kind === 'FINAL') {
       const finalFenceAt = new Date(event.data_checked_at!).getTime();
       for (const current of currentResults.values()) {
@@ -4117,30 +4104,27 @@ async function captureMyFplSnapshotOnce(
       }
     }
 
-    for (const historicalResult of resultRows) {
-      if (historicalResult.event_id >= eventId) continue;
-      const historicalEntry = entrySourceById.get(historicalResult.entry_id);
-      if (
-        !historicalEntry ||
-        !isEntryEligibleForEvent({
-          startedEvent: historicalEntry.started_event,
-          eventId: historicalResult.event_id,
-        })
-      ) {
-        // Backfilled result rows can legitimately predate a late entrant's
-        // first scoring event. They must not become review timeline inputs.
-        continue;
-      }
-      const key = `${historicalResult.entry_id}:${historicalResult.event_id}`;
-      const historicalPicks = historicalReviewPicksByEntryEvent.get(key) ?? [];
-      const finalPicks = overlayFinalResultPicks(historicalResult, historicalPicks);
+    // Read history in cursor batches. Convert each entry/event before fetching
+    // more rows so full pick rows and their overlaid copies cannot accumulate
+    // for the entire season in the worker.
+    const historicalReviewGameweeks = new Map<number, MyFplManagerReviewGameweekInput[]>();
+    const appendHistoricalReview = (sourcePicks: readonly PickRow[]): void => {
+      const first = sourcePicks[0];
+      if (!first) return;
+      const result = resultsByEntry
+        .get(first.entry_id)
+        ?.find((row) => row.event_id === first.event_id);
+      // Backfilled rows before a late entrant's first scoring event are absent
+      // from resultsByEntry and must not become review timeline inputs.
+      if (!result) return;
+      const finalPicks = overlayFinalResultPicks(result, sourcePicks);
       if (!finalPicks) {
         throw new MyFplSnapshotIncompleteError(
-          `Entry ${historicalResult.entry_id} review picks are incomplete for event ${historicalResult.event_id}`,
+          `Entry ${result.entry_id} review picks are incomplete for event ${result.event_id}`,
         );
       }
-      const historicalFenceAt = historicalResult.event_data_checked_at
-        ? new Date(historicalResult.event_data_checked_at).getTime()
+      const historicalFenceAt = result.event_data_checked_at
+        ? new Date(result.event_data_checked_at).getTime()
         : Number.NaN;
       if (
         !Number.isFinite(historicalFenceAt) ||
@@ -4152,10 +4136,43 @@ async function captureMyFplSnapshotOnce(
         )
       ) {
         throw new MyFplSnapshotIncompleteError(
-          `Entry ${historicalResult.entry_id} historical player stats are older than data_checked_at for event ${historicalResult.event_id}`,
+          `Entry ${result.entry_id} historical player stats are older than data_checked_at for event ${result.event_id}`,
         );
       }
-      historicalReviewPicksByEntryEvent.set(key, finalPicks);
+      const autoSubs = automaticSubElements(result.automatic_substitutions);
+      const picks = finalPicks.map((pick) => mapPick(pick, autoSubs));
+      const reviews = historicalReviewGameweeks.get(result.entry_id) ?? [];
+      reviews.push(managerReviewGameweekInput(result, picks, 'FINAL'));
+      historicalReviewGameweeks.set(result.entry_id, reviews);
+    };
+
+    let sourcePicks: PickRow[] = [];
+    for await (const batch of historicalReviewPickRows.cursor(512)) {
+      for (const pick of batch) {
+        const first = sourcePicks[0];
+        if (first && (pick.entry_id !== first.entry_id || pick.event_id !== first.event_id)) {
+          appendHistoricalReview(sourcePicks);
+          sourcePicks = [];
+        }
+        sourcePicks.push(pick);
+      }
+    }
+    appendHistoricalReview(sourcePicks);
+
+    // An entire missing group never enters the cursor. Require every eligible
+    // historical result to have been represented, even for an empty entry.
+    for (const [entryId, results] of resultsByEntry) {
+      const reviews = historicalReviewGameweeks.get(entryId) ?? [];
+      let position = 0;
+      for (const result of results) {
+        if (result.event_id >= eventId) continue;
+        if (reviews[position]?.eventId !== result.event_id) {
+          throw new MyFplSnapshotIncompleteError(
+            `Entry ${entryId} review picks are incomplete for event ${result.event_id}`,
+          );
+        }
+        position += 1;
+      }
     }
 
     if (kind === 'FINAL' && event.data_checked_at) {
@@ -4651,24 +4668,11 @@ async function captureMyFplSnapshotOnce(
         ? new Map(projectedScore.effectiveLineup.map((row) => [row.elementId, row] as const))
         : undefined;
       const picks = entryPicks.map((row) => mapPick(row, autoSubs, effectiveLineup));
-      const reviewGameweeksByEvent = new Map<number, MyFplManagerReviewGameweekInput>();
-      for (const reviewResult of resultsByEntry.get(entry.entry_id) ?? []) {
-        if (reviewResult.event_id >= eventId) continue;
-        const reviewPickRows =
-          historicalReviewPicksByEntryEvent.get(`${entry.entry_id}:${reviewResult.event_id}`) ?? [];
-        const reviewAutoSubs = automaticSubElements(reviewResult.automatic_substitutions);
-        const reviewPicks = reviewPickRows.map((row) => mapPick(row, reviewAutoSubs));
-        reviewGameweeksByEvent.set(
-          reviewResult.event_id,
-          managerReviewGameweekInput(reviewResult, reviewPicks, 'FINAL'),
-        );
-      }
+      const reviewGameweeks = historicalReviewGameweeks.get(entry.entry_id) ?? [];
+      historicalReviewGameweeks.delete(entry.entry_id);
       if (currentResult) {
-        reviewGameweeksByEvent.set(eventId, managerReviewGameweekInput(currentResult, picks, kind));
+        reviewGameweeks.push(managerReviewGameweekInput(currentResult, picks, kind));
       }
-      const reviewGameweeks = [...reviewGameweeksByEvent.values()].sort(
-        (left, right) => left.eventId - right.eventId,
-      );
       if (
         !isEmpty &&
         reviewGameweeks.length !== history.length + (kind === 'PROVISIONAL' ? 1 : 0)
@@ -5124,9 +5128,7 @@ async function captureMyFplSnapshotOnce(
         payload,
       })),
     };
-    const contentSha256 = createHash('sha256')
-      .update(postgresJsonbCanonicalJson(content), 'utf8')
-      .digest('hex');
+    const contentSha256 = postgresJsonbContentHash(content);
 
     // A scope mutation can dirty the generation without changing the
     // captured bytes. After the deliberate deep verification, preserve the

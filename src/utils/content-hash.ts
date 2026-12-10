@@ -27,6 +27,12 @@ export function canonicalJson(value: unknown): string {
   return serialized;
 }
 
+function postgresJsonbKeys(value: object): string[] {
+  return Object.keys(value).sort(
+    (left, right) => left.length - right.length || (left < right ? -1 : left > right ? 1 : 0),
+  );
+}
+
 function serializePostgresJsonb(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map(serializePostgresJsonb).join(', ')}]`;
@@ -34,11 +40,9 @@ function serializePostgresJsonb(value: unknown): string {
   if (value instanceof Date) return JSON.stringify(value.toISOString());
   if (value !== null && typeof value === 'object') {
     const record = value as Record<string, unknown>;
-    const entries = Object.keys(record)
-      .sort(
-        (left, right) => left.length - right.length || (left < right ? -1 : left > right ? 1 : 0),
-      )
-      .map((key) => `${JSON.stringify(key)}: ${serializePostgresJsonb(record[key])}`);
+    const entries = postgresJsonbKeys(record).map(
+      (key) => `${JSON.stringify(key)}: ${serializePostgresJsonb(record[key])}`,
+    );
     return `{${entries.join(', ')}}`;
   }
   const serialized = JSON.stringify(value);
@@ -52,7 +56,40 @@ export function postgresJsonbCanonicalJson(value: unknown): string {
 }
 
 export function postgresJsonbContentHash(value: unknown): string {
-  return createHash('sha256').update(postgresJsonbCanonicalJson(value), 'utf8').digest('hex');
+  const hash = createHash('sha256');
+  const writeValue = (entry: unknown): void => {
+    if (!Array.isArray(entry)) {
+      hash.update(serializePostgresJsonb(entry), 'utf8');
+      return;
+    }
+    hash.update('[');
+    for (let index = 0; index < entry.length; index += 1) {
+      if (index > 0) hash.update(', ');
+      if (index in entry) hash.update(serializePostgresJsonb(entry[index]), 'utf8');
+    }
+    hash.update(']');
+  };
+
+  // Stream the top-level arrays one row at a time. Each row still uses the
+  // canonical serializer, preserving publication digests across deployments.
+  if (
+    value !== null &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    !(value instanceof Date)
+  ) {
+    const record = value as Record<string, unknown>;
+    hash.update('{');
+    postgresJsonbKeys(record).forEach((key, index) => {
+      if (index > 0) hash.update(', ');
+      hash.update(`${JSON.stringify(key)}: `, 'utf8');
+      writeValue(record[key]);
+    });
+    hash.update('}');
+  } else {
+    writeValue(value);
+  }
+  return hash.digest('hex');
 }
 
 /** Cryptographic hash for normalized source payloads and persistence fences. */
