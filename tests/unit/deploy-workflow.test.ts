@@ -596,6 +596,10 @@ if parse_source_media_schema_state $'present\nabsent\n' >/dev/null 2>&1; then ex
     expect(
       dockerfile.match(/apk add --no-cache libcrypto3=3\.5\.10-r0 libssl3=3\.5\.10-r0/g),
     ).toHaveLength(2);
+    const runner = dockerfile.split(' AS runner\n')[1] ?? '';
+    expect(runner).toContain('busybox=1.37.0-r21 busybox-binsh=1.37.0-r21 ssl_client=1.37.0-r21');
+    expect(runner).toContain('musl=1.2.5-r13 musl-utils=1.2.5-r13');
+    expect(runner).toContain('zlib=1.4-r0');
     expect(ciWorkflow).toContain('test -x /app/letletme-grok-runner');
     expect(ciWorkflow).toContain('getent group letletme-grok-bridge');
     expect(ciWorkflow).not.toContain('grok-home');
