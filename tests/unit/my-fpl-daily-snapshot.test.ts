@@ -1153,7 +1153,9 @@ describe('My FPL daily snapshot publication contract', () => {
   });
 
   test('decides same-day provisional noops only after normalized content hashing', () => {
-    const contentHash = publicationService.indexOf('const contentSha256 = createHash');
+    const contentHash = publicationService.indexOf(
+      'const contentSha256 = postgresJsonbContentHash(content)',
+    );
     const matchingGuard = publicationService.lastIndexOf(
       'isMatchingProvisionalMyFplPublication(active',
     );

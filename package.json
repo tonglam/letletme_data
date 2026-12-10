@@ -96,7 +96,7 @@
     "dotenv": "^16.5.0",
     "drizzle-orm": "^0.45.2",
     "elysia": "1.4.29",
-    "fast-xml-parser": "5.11.0",
+    "fast-xml-parser": "5.12.1",
     "file-type": "21.3.3",
     "ioredis": "^5.6.1",
     "jsdom": "26.1.0",
@@ -110,13 +110,15 @@
     "@eslint/plugin-kit": "0.3.4",
     "ajv": "6.14.0",
     "brace-expansion": "5.0.12",
+    "cross-spawn": "7.1.1",
     "esbuild": "0.25.12",
     "file-type": "21.3.3",
     "flatted": "3.4.2",
     "js-yaml": "4.3.2",
-    "minimatch": "10.2.5",
+    "minimatch": "11.0.10",
     "picomatch": "4.0.4",
     "uuid": "11.1.1",
-    "fast-copy": "3.1.0"
+    "fast-copy": "3.1.0",
+    "ws": "8.23.0"
   }
 }

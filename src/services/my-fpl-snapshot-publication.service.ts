@@ -16,7 +16,11 @@ import {
 } from '../domain/my-fpl-manager-review';
 import type { Fixture } from '../types';
 import { getDbClient } from '../db/singleton';
-import { contentHash, postgresJsonbCanonicalJson } from '../utils/content-hash';
+import {
+  contentHash,
+  postgresJsonbCanonicalJson,
+  postgresJsonbContentHash,
+} from '../utils/content-hash';
 import { logInfo, logWarn } from '../utils/logger';
 import {
   buildScoreInputRevision,
@@ -3547,6 +3551,33 @@ export async function auditMyFplSnapshotIntegrity(
   });
 }
 
+async function* entriesWithHistoricalReviewPicks(
+  entries: readonly EntrySource[],
+  pickBatches: AsyncIterable<readonly PickRow[]>,
+): AsyncGenerator<{ entry: EntrySource; picksByEvent: ReadonlyMap<number, PickRow[]> }> {
+  // Both inputs are ordered by entry ID. Keep a single entry's picks across
+  // cursor fetches and yield entries with no picks for the same completeness
+  // checks. Capture must exhaust this iterator before issuing more SQL.
+  let entryIndex = 0;
+  let picksByEvent = new Map<number, PickRow[]>();
+  for await (const batch of pickBatches) {
+    for (const pick of batch) {
+      while (entries[entryIndex] && entries[entryIndex].entry_id < pick.entry_id) {
+        yield { entry: entries[entryIndex++], picksByEvent };
+        picksByEvent = new Map();
+      }
+      if (entries[entryIndex]?.entry_id !== pick.entry_id) continue;
+      const picks = picksByEvent.get(pick.event_id) ?? [];
+      picks.push(pick);
+      picksByEvent.set(pick.event_id, picks);
+    }
+  }
+  while (entryIndex < entries.length) {
+    yield { entry: entries[entryIndex++], picksByEvent };
+    picksByEvent = new Map();
+  }
+}
+
 async function captureMyFplSnapshotOnce(
   season: FplSeasonRef,
   eventId: number,
@@ -3861,14 +3892,9 @@ async function captureMyFplSnapshotOnce(
             `Entry ${entry.entry_id} final transfer checkpoint is missing or older than data_checked_at for event ${eventId}`,
           );
         }
-        const previous = resultRows
-          .filter(
-            (row) =>
-              row.entry_id === entry.entry_id &&
-              row.event_id >= firstScoringEvent &&
-              row.event_id < eventId,
-          )
-          .at(-1);
+        const previous = resultsByEntry
+          .get(entry.entry_id)
+          ?.findLast((row) => row.event_id < eventId);
         const previousTotal = previous?.overall_points ?? 0;
         const reconciles = current.overall_points === previousTotal + current.event_net_points;
         const acceptsUnrankedFirstEvent = isAuthoritativeUnrankedFirstEventResult({
@@ -4046,7 +4072,7 @@ async function captureMyFplSnapshotOnce(
     `;
     const picksByEntry = groupBy(pickRows, (row) => row.entry_id);
 
-    const historicalReviewPickRows = await tx<PickRow[]>`
+    const historicalReviewPickRows = tx<PickRow[]>`
       SELECT pick.entry_id, pick.event_id, pick.element_id AS element, pick.position,
              player.web_name, team.short_name AS team_short_name,
              team.name AS team_name, player.element_type,
@@ -4081,14 +4107,6 @@ async function captureMyFplSnapshotOnce(
         AND pick.event_id < ${eventId}
       ORDER BY pick.entry_id, pick.event_id, pick.position
     `;
-    const historicalReviewPicksByEntryEvent = new Map<string, PickRow[]>();
-    for (const pick of historicalReviewPickRows) {
-      const key = `${pick.entry_id}:${pick.event_id}`;
-      const rows = historicalReviewPicksByEntryEvent.get(key) ?? [];
-      rows.push(pick);
-      historicalReviewPicksByEntryEvent.set(key, rows);
-    }
-
     if (kind === 'FINAL') {
       const finalFenceAt = new Date(event.data_checked_at!).getTime();
       for (const current of currentResults.values()) {
@@ -4115,47 +4133,6 @@ async function captureMyFplSnapshotOnce(
         }
         picksByEntry.set(current.entry_id, finalPicks);
       }
-    }
-
-    for (const historicalResult of resultRows) {
-      if (historicalResult.event_id >= eventId) continue;
-      const historicalEntry = entrySourceById.get(historicalResult.entry_id);
-      if (
-        !historicalEntry ||
-        !isEntryEligibleForEvent({
-          startedEvent: historicalEntry.started_event,
-          eventId: historicalResult.event_id,
-        })
-      ) {
-        // Backfilled result rows can legitimately predate a late entrant's
-        // first scoring event. They must not become review timeline inputs.
-        continue;
-      }
-      const key = `${historicalResult.entry_id}:${historicalResult.event_id}`;
-      const historicalPicks = historicalReviewPicksByEntryEvent.get(key) ?? [];
-      const finalPicks = overlayFinalResultPicks(historicalResult, historicalPicks);
-      if (!finalPicks) {
-        throw new MyFplSnapshotIncompleteError(
-          `Entry ${historicalResult.entry_id} review picks are incomplete for event ${historicalResult.event_id}`,
-        );
-      }
-      const historicalFenceAt = historicalResult.event_data_checked_at
-        ? new Date(historicalResult.event_data_checked_at).getTime()
-        : Number.NaN;
-      if (
-        !Number.isFinite(historicalFenceAt) ||
-        finalPicks.some(
-          (pick) =>
-            pick.total_points === null ||
-            pick.stats_updated_at === null ||
-            new Date(pick.stats_updated_at).getTime() < historicalFenceAt,
-        )
-      ) {
-        throw new MyFplSnapshotIncompleteError(
-          `Entry ${historicalResult.entry_id} historical player stats are older than data_checked_at for event ${historicalResult.event_id}`,
-        );
-      }
-      historicalReviewPicksByEntryEvent.set(key, finalPicks);
     }
 
     if (kind === 'FINAL' && event.data_checked_at) {
@@ -4555,7 +4532,7 @@ async function captureMyFplSnapshotOnce(
       entry_id: number;
       picks_count: number;
       is_empty: boolean;
-      payload: JsonRecord;
+      payload: string;
     }> = [];
     const readyEntryIds = new Set<number>();
     const scoreRevisionsByEntry = new Map<
@@ -4563,7 +4540,10 @@ async function captureMyFplSnapshotOnce(
       { inputRevision: string; scoreRevision: string } | null
     >();
     const emptyEntryCount = 0;
-    for (const entry of entries) {
+    for await (const { entry, picksByEvent } of entriesWithHistoricalReviewPicks(
+      entries,
+      historicalReviewPickRows.cursor(512),
+    )) {
       const entryPicks = picksByEntry.get(entry.entry_id) ?? [];
       const isEmpty = !isEntryEligibleForEvent({
         startedEvent: entry.started_event,
@@ -4651,24 +4631,38 @@ async function captureMyFplSnapshotOnce(
         ? new Map(projectedScore.effectiveLineup.map((row) => [row.elementId, row] as const))
         : undefined;
       const picks = entryPicks.map((row) => mapPick(row, autoSubs, effectiveLineup));
-      const reviewGameweeksByEvent = new Map<number, MyFplManagerReviewGameweekInput>();
-      for (const reviewResult of resultsByEntry.get(entry.entry_id) ?? []) {
-        if (reviewResult.event_id >= eventId) continue;
-        const reviewPickRows =
-          historicalReviewPicksByEntryEvent.get(`${entry.entry_id}:${reviewResult.event_id}`) ?? [];
-        const reviewAutoSubs = automaticSubElements(reviewResult.automatic_substitutions);
-        const reviewPicks = reviewPickRows.map((row) => mapPick(row, reviewAutoSubs));
-        reviewGameweeksByEvent.set(
-          reviewResult.event_id,
-          managerReviewGameweekInput(reviewResult, reviewPicks, 'FINAL'),
-        );
+      const reviewGameweeks: MyFplManagerReviewGameweekInput[] = [];
+      for (const result of resultsByEntry.get(entry.entry_id) ?? []) {
+        if (result.event_id >= eventId) continue;
+        const finalPicks = overlayFinalResultPicks(result, picksByEvent.get(result.event_id) ?? []);
+        if (!finalPicks) {
+          throw new MyFplSnapshotIncompleteError(
+            `Entry ${entry.entry_id} review picks are incomplete for event ${result.event_id}`,
+          );
+        }
+        const historicalFenceAt = result.event_data_checked_at
+          ? new Date(result.event_data_checked_at).getTime()
+          : Number.NaN;
+        if (
+          !Number.isFinite(historicalFenceAt) ||
+          finalPicks.some(
+            (pick) =>
+              pick.total_points === null ||
+              pick.stats_updated_at === null ||
+              new Date(pick.stats_updated_at).getTime() < historicalFenceAt,
+          )
+        ) {
+          throw new MyFplSnapshotIncompleteError(
+            `Entry ${entry.entry_id} historical player stats are older than data_checked_at for event ${result.event_id}`,
+          );
+        }
+        const reviewAutoSubs = automaticSubElements(result.automatic_substitutions);
+        const reviewPicks = finalPicks.map((pick) => mapPick(pick, reviewAutoSubs));
+        reviewGameweeks.push(managerReviewGameweekInput(result, reviewPicks, 'FINAL'));
       }
       if (currentResult) {
-        reviewGameweeksByEvent.set(eventId, managerReviewGameweekInput(currentResult, picks, kind));
+        reviewGameweeks.push(managerReviewGameweekInput(currentResult, picks, kind));
       }
-      const reviewGameweeks = [...reviewGameweeksByEvent.values()].sort(
-        (left, right) => left.eventId - right.eventId,
-      );
       if (
         !isEmpty &&
         reviewGameweeks.length !== history.length + (kind === 'PROVISIONAL' ? 1 : 0)
@@ -4692,7 +4686,7 @@ async function captureMyFplSnapshotOnce(
         entry_id: entry.entry_id,
         picks_count: picks.length,
         is_empty: isEmpty,
-        payload: {
+        payload: postgresJsonbCanonicalJson({
           contractVersion: 2,
           entry: mapIdentity(
             kind === 'FINAL' && currentResult
@@ -4715,7 +4709,7 @@ async function captureMyFplSnapshotOnce(
             ...managerReview,
             transfers: (transfersByEntry.get(entry.entry_id) ?? []).map(mapTransfer),
           },
-        },
+        }),
       });
     }
 
@@ -5113,7 +5107,14 @@ async function captureMyFplSnapshotOnce(
       eventId,
       kind,
       snapshotDate,
-      entries: payloadEntries.map(({ payload, entry_id }) => ({ entry_id, payload })),
+      // Rehydrate one serialized entry at a time while hashing. Keeping the
+      // entire season's nested review and holding objects live is unnecessary.
+      entries: payloadEntries.map(({ payload, entry_id }) => ({
+        entry_id,
+        get payload(): JsonRecord {
+          return JSON.parse(payload) as JsonRecord;
+        },
+      })),
       tournaments: tournamentPayloadRows.map(({ tournament_id, entry_id, payload }) => ({
         tournament_id,
         entry_id,
@@ -5124,9 +5125,7 @@ async function captureMyFplSnapshotOnce(
         payload,
       })),
     };
-    const contentSha256 = createHash('sha256')
-      .update(postgresJsonbCanonicalJson(content), 'utf8')
-      .digest('hex');
+    const contentSha256 = postgresJsonbContentHash(content);
 
     // A scope mutation can dirty the generation without changing the
     // captured bytes. After the deliberate deep verification, preserve the
@@ -5217,7 +5216,7 @@ async function captureMyFplSnapshotOnce(
                (value->>'entry_id')::integer,
                (value->>'picks_count')::integer,
                (value->>'is_empty')::boolean,
-               value->'payload'
+               (value->>'payload')::jsonb
         FROM jsonb_array_elements(${JSON.stringify(entryBatch)}::jsonb) value
       `;
     }
