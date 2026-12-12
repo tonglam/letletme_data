@@ -24,7 +24,7 @@ import { isFreshnessBoundaryNewer } from '../domain/freshness';
 import { assistantManagerPointsFactFromProviderObservation } from '../domain/event-live-manager-points';
 import type { FplSeasonRef } from '../domain/fpl-season';
 import { contentHash } from '../utils/content-hash';
-import { CacheError } from '../utils/errors';
+import { CacheError, IncompleteDataSyncError } from '../utils/errors';
 import { logError, logInfo } from '../utils/logger';
 import { withMutationScopes } from '../utils/mutation-scopes';
 import type { RawFPLEntryEventPicksResponse } from '../types';
@@ -853,7 +853,7 @@ export async function syncEntryEventTransfers(
     const transfers = await fplClient.getEntryTransfers(entryId);
     const pointsByElement =
       options?.pointsByElement ?? (await getPointsByElement(season.seasonCode, eventId));
-    await withMutationScopes(
+    const accepted = await withMutationScopes(
       {
         queueName: 'entry-sync',
         jobName: 'entry-transfers',
@@ -870,6 +870,23 @@ export async function syncEntryEventTransfers(
           { sourceCheckedAt: transferSyncStartedAt.exact },
         ),
     );
+    if (!accepted) {
+      // A newer pre-deadline observation can still cover only the previous event.
+      const gaps = await entryEventTransfersRepository.findEntryIdsNeedingSync(
+        season,
+        [entryId],
+        eventId,
+      );
+      if (gaps.length > 0) {
+        throw new IncompleteDataSyncError(
+          'Winning transfer history does not cover the requested event',
+          1,
+          0,
+          0,
+          1,
+        );
+      }
+    }
     logInfo('Entry event transfers sync completed', { entryId, eventId });
     return { entryId, eventId };
   } catch (error) {

@@ -333,7 +333,7 @@ export const createEntryEventTransfersRepository = (dbInstance?: DbOrTransaction
             .select({
               entryId: entriesInCompetition.entryId,
               sourceIsFresh: sql<boolean>`${entriesInCompetition.transfersSourceCheckedAt} >=
-                ${exactFreshAfter}::timestamptz`,
+                ${exactFreshAfter}::text::timestamptz`,
             })
             .from(entriesInCompetition)
             .where(
@@ -384,20 +384,22 @@ export const createEntryEventTransfersRepository = (dbInstance?: DbOrTransaction
         ) {
           throw new Error('Transfer checkpoint event must be between zero and the synced event');
         }
-        const sourceCheckedAt =
-          options?.sourceCheckedAt instanceof Date
-            ? options.sourceCheckedAt
-            : options?.sourceCheckedAt
-              ? new Date(options.sourceCheckedAt)
-              : null;
-        if (!sourceCheckedAt || !Number.isFinite(sourceCheckedAt.getTime())) {
+        const source = options?.sourceCheckedAt;
+        if (!source || !Number.isFinite(new Date(source).getTime())) {
           throw new Error('A valid transfer source checkpoint is required');
         }
+        // Bind text so postgres.js cannot round timestamptz parameters through JS Date.
+        const sourceCheckedAt = source instanceof Date ? source.toISOString() : source;
+        const checkpoint = sql`${sourceCheckedAt}::text::timestamptz`;
 
         const accepted = await db.transaction(async (tx) => {
           await lockEntry(tx, season, entryId);
           const [sourceOrder] = await tx
-            .select({ sourceCheckedAt: entriesInCompetition.transfersSourceCheckedAt })
+            .select({
+              alreadyChecked: sql<
+                boolean | null
+              >`${entriesInCompetition.transfersSourceCheckedAt} >= ${checkpoint}`,
+            })
             .from(entriesInCompetition)
             .where(
               and(
@@ -405,13 +407,12 @@ export const createEntryEventTransfersRepository = (dbInstance?: DbOrTransaction
                 eq(entriesInCompetition.entryId, entryId),
               ),
             );
-          if (sourceOrder?.sourceCheckedAt && sourceOrder.sourceCheckedAt >= sourceCheckedAt) {
+          if (sourceOrder?.alreadyChecked) {
             logInfo('Rejected stale entry transfer history replacement', {
               season: season.seasonCode,
               entryId,
               eventId,
-              sourceCheckedAt: sourceCheckedAt.toISOString(),
-              winnerSourceCheckedAt: sourceOrder.sourceCheckedAt.toISOString(),
+              sourceCheckedAt,
             });
             return false;
           }
@@ -475,7 +476,7 @@ export const createEntryEventTransfersRepository = (dbInstance?: DbOrTransaction
                   COALESCE(${entriesInCompetition.transfersSyncedThroughEventId}, 0),
                   ${checkpointThroughEventId}
                 )`,
-              transfersSourceCheckedAt: sourceCheckedAt,
+              transfersSourceCheckedAt: checkpoint,
               updatedAt: new Date(),
             })
             .where(

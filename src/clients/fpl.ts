@@ -1472,6 +1472,14 @@ class FPLClient {
       const data: unknown = await response.json();
 
       const validated = TransfersSchema.parse(data);
+      // This response replaces the entire history for the requested entry.
+      if (validated.some((transfer) => transfer.entry !== entryId)) {
+        throw new FPLClientError(
+          'Transfer history does not belong to the requested entry',
+          undefined,
+          'VALIDATION_ERROR',
+        );
+      }
 
       logDebug('Successfully fetched and validated entry transfers', {
         entryId,
