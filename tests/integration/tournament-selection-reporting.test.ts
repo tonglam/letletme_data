@@ -2,7 +2,7 @@ import { assertIntegrationEnv } from './helpers/env-guard';
 
 assertIntegrationEnv();
 
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 
 import { getDbClient } from '../../src/db/singleton';
 import { seasonRepository } from '../../src/repositories/seasons';
@@ -11,6 +11,7 @@ import {
   refreshTournamentSelectionStatsMaterializedView,
   syncTournamentSelectionStats,
 } from '../../src/services/tournament-selection-stats.service';
+import { publishTournamentTrendScope } from '../../src/services/tournament-trends-publication.service';
 import { IncompleteDataSyncError } from '../../src/utils/errors';
 
 const SEASON_ID = 2011;
@@ -23,6 +24,10 @@ const PLAYER_IDS = Array.from({ length: 15 }, (_, index) => 990_201 + index);
 
 async function cleanup(): Promise<void> {
   const sql = await getDbClient();
+  await sql`
+    DELETE FROM competition.entry_event_transfers
+    WHERE season_id = ${SEASON_ID} AND entry_id = ANY(${[...ENTRY_IDS]}::integer[])
+  `;
   await sql`
     DELETE FROM competition.entry_event_pick_heads
     WHERE season_id = ${SEASON_ID}
@@ -272,8 +277,195 @@ async function seed(): Promise<void> {
   `;
 }
 
-beforeAll(seed);
+beforeEach(seed);
 afterAll(cleanup);
+
+describe('tournament Trends publication identity', () => {
+  async function publish() {
+    return publishTournamentTrendScope(
+      await seasonRepository.requireByCode('1112'),
+      TOURNAMENT_ID,
+      EVENT_ID,
+    );
+  }
+
+  async function active() {
+    const sql = await getDbClient();
+    return sql`
+      SELECT publication_id::int, revision::int, source_checksum, source_watermark::text,
+             element_id, selected_count, effective_selection_count, captain_count,
+             vice_captain_count, transfer_in_count, transfer_out_count, player_name
+      FROM reporting.tournament_selection_stat_publications JOIN reporting.tournament_selection_stat_rows USING (publication_id)
+      WHERE season_id = ${SEASON_ID} AND tournament_id = ${TOURNAMENT_ID} AND event_id = ${EVENT_ID} AND is_active
+      ORDER BY element_id
+    `;
+  }
+
+  test('publishes a correction once even when the maximum source time is unchanged', async () => {
+    const sql = await getDbClient();
+    await sql`
+      UPDATE competition.entry_event_picks
+      SET is_captain = position = 1, is_vice_captain = position = 2,
+          multiplier = CASE WHEN position = 1 THEN 2 ELSE 1 END
+      WHERE season_id = ${SEASON_ID} AND event_id = ${EVENT_ID} AND entry_id = ${ENTRY_IDS[1]} AND position <= 2
+    `;
+    const first = await publish();
+    expect(first).toMatchObject({ state: 'READY', revision: 1, rows: 15 });
+    const before = await active();
+    expect(before[0]).toMatchObject({
+      captain_count: 2,
+      vice_captain_count: 0,
+      effective_selection_count: 4,
+    });
+    await sql`
+      UPDATE competition.entry_event_picks
+      SET is_captain = position = 2, is_vice_captain = position = 1,
+          multiplier = CASE WHEN position = 2 THEN 2 ELSE 1 END
+      WHERE season_id = ${SEASON_ID} AND event_id = ${EVENT_ID} AND entry_id = ${ENTRY_IDS[1]} AND position <= 2
+    `;
+    const pair = await Promise.all([publish(), publish()]);
+    expect(pair.map((result) => result.state).sort()).toEqual(['READY', 'REUSED']);
+    const after = await active();
+    expect(after).toHaveLength(15);
+    for (const row of after.slice(0, 2)) {
+      expect(row).toMatchObject({
+        revision: 2,
+        source_watermark: before[0].source_watermark,
+        captain_count: 1,
+        vice_captain_count: 1,
+        effective_selection_count: 3,
+        selected_count: 2,
+      });
+      expect(row.source_checksum).not.toBe(before[0].source_checksum);
+    }
+    expect(await publish()).toMatchObject({
+      state: 'REUSED',
+      publicationId: after[0].publication_id,
+      rows: 0,
+    });
+  });
+
+  test('uses separate transfer totals and ignores timestamp-only changes', async () => {
+    const sql = await getDbClient();
+    await sql`
+      UPDATE competition.entries SET transfers_synced_through_event_id = 0
+      WHERE season_id = ${SEASON_ID} AND entry_id = ${ENTRY_IDS[1]}
+    `;
+    const partial = await publish();
+    expect(partial).toMatchObject({ state: 'READY', revision: 1, transfersState: 'NOT_READY' });
+    expect((await active())[0].transfer_in_count).toBeNull();
+    await sql`
+      UPDATE competition.entries SET transfers_synced_through_event_id = 1
+      WHERE season_id = ${SEASON_ID} AND entry_id = ${ENTRY_IDS[1]}
+    `;
+    expect(await publish()).toMatchObject({
+      revision: 2,
+      transfersState: 'READY',
+    });
+    expect((await active())[0].transfer_in_count).toBe(0);
+    await sql`
+      INSERT INTO competition.entry_event_transfers
+        (season_id, transfer_id, entry_id, event_id, element_in_id, element_out_id, transfer_time)
+      VALUES
+        (${SEASON_ID}, 1, ${ENTRY_IDS[0]}, ${EVENT_ID}, ${PLAYER_IDS[0]}, ${PLAYER_IDS[1]}, now()),
+        (${SEASON_ID}, 2, ${ENTRY_IDS[0]}, ${EVENT_ID}, ${PLAYER_IDS[3]}, ${PLAYER_IDS[4]}, now())
+    `;
+    const withMoves = await publish();
+    expect(withMoves).toMatchObject({ state: 'READY', revision: 3 });
+    const before = await active();
+    expect(before[0]).toMatchObject({
+      selected_count: 2,
+      transfer_in_count: 1,
+      transfer_out_count: 0,
+    });
+    expect(before[1]).toMatchObject({
+      selected_count: 2,
+      transfer_in_count: 0,
+      transfer_out_count: 1,
+    });
+    await sql`
+      UPDATE competition.entry_event_transfers SET updated_at = now() + interval '1 minute'
+      WHERE season_id = ${SEASON_ID} AND entry_id = ${ENTRY_IDS[0]} AND event_id = ${EVENT_ID}
+    `;
+    const replay = await publish();
+    expect(replay).toMatchObject({
+      state: 'REUSED',
+      publicationId: withMoves.publicationId,
+      rows: 0,
+    });
+    expect(await active()).toEqual(before);
+    await sql`
+      UPDATE competition.entry_event_transfers SET element_in_id = ${PLAYER_IDS[2]}
+      WHERE season_id = ${SEASON_ID} AND transfer_id = 1
+    `;
+    expect(await publish()).toMatchObject({ state: 'READY', revision: 4 });
+    expect((await active())[0].transfer_in_count).toBe(0);
+  });
+
+  test('excludes later starters and binds identical stats to the eligible roster and metadata', async () => {
+    const sql = await getDbClient();
+    await sql`
+      UPDATE competition.entries SET started_event = 2 WHERE season_id = ${SEASON_ID} AND entry_id = ${ENTRY_IDS[1]}
+    `;
+    const first = await publish();
+    expect(first).toMatchObject({ state: 'READY', revision: 1, rows: 15 });
+    expect((await active())[0].selected_count).toBe(1);
+    await sql`
+      UPDATE competition.entry_event_picks
+      SET is_captain = position = 1, is_vice_captain = position = 2,
+          multiplier = CASE WHEN position = 1 THEN 2 ELSE 1 END, source_updated_at = now() + interval '1 hour'
+      WHERE season_id = ${SEASON_ID} AND entry_id = ${ENTRY_IDS[1]} AND event_id = ${EVENT_ID} AND position <= 2
+    `;
+    expect(await publish()).toMatchObject({ state: 'REUSED', publicationId: first.publicationId });
+    await sql`
+      UPDATE competition.entry_event_picks SET source_updated_at = source_created_at
+      WHERE season_id = ${SEASON_ID} AND entry_id = ${ENTRY_IDS[1]} AND event_id = ${EVENT_ID}
+    `;
+    await sql`
+      UPDATE competition.entries SET started_event = CASE WHEN entry_id = ${ENTRY_IDS[0]} THEN 2 ELSE 1 END
+      WHERE season_id = ${SEASON_ID} AND entry_id = ANY(${[...ENTRY_IDS]}::int[])
+    `;
+    const swapped = await publish();
+    expect(swapped).toMatchObject({ state: 'READY', revision: 2 });
+    await sql`
+      UPDATE fpl.players SET first_name = 'New', second_name = 'Name'
+      WHERE season_id = ${SEASON_ID} AND element_id = ${PLAYER_IDS[0]}
+    `;
+    expect(await publish()).toMatchObject({ state: 'READY', revision: 3 });
+    expect((await active())[0].player_name).toBe('New Name');
+    await sql`
+      UPDATE fpl.players SET first_name = NULL, second_name = NULL
+      WHERE season_id = ${SEASON_ID} AND element_id = ${PLAYER_IDS[0]}
+    `;
+    // The matching second revision is inactive and cannot acknowledge this publish.
+    expect(await publish()).toMatchObject({ state: 'READY', revision: 4, isActive: true });
+  });
+
+  test('keeps the last active rows on a failed insert or incomplete picks', async () => {
+    const sql = await getDbClient();
+    const first = await publish();
+    expect(first).toMatchObject({ state: 'READY', revision: 1, rows: 15 });
+    const before = await active();
+    await sql`
+      UPDATE fpl.players SET first_name = ' ', second_name = ' '
+      WHERE season_id = ${SEASON_ID} AND element_id = ${PLAYER_IDS[14]}
+    `;
+    await expect(publish()).rejects.toThrow('tournament_selection_stat_rows_player_name_nonempty');
+    expect(await active()).toEqual(before);
+    await sql`
+      DELETE FROM competition.entry_event_picks
+      WHERE season_id = ${SEASON_ID} AND entry_id = ${ENTRY_IDS[1]} AND event_id = ${EVENT_ID} AND position = 15
+    `;
+    expect(await publish()).toMatchObject({
+      revision: 2,
+      state: 'COLLECTING',
+      publicationState: 'COLLECTING',
+      isActive: false,
+      rows: 0,
+    });
+    expect(await active()).toEqual(before);
+  });
+});
 
 describe('tournament selection reporting materialized view', () => {
   test('calculates once, uses eligible-entry denominators, and fails closed on incomplete sources', async () => {

@@ -3,7 +3,10 @@ import { withDatabaseTransaction } from '../db/singleton';
 import type { FplSeasonRef } from '../domain/fpl-season';
 import { logError, logInfo } from '../utils/logger';
 
-type ScopeAudit = {
+type ScopeSnapshot = {
+  entry_ids: number[];
+  source_watermark: string;
+  trend_rows: TrendRow[];
   expected_entries: number;
   complete_pick_entries: number;
   transfer_checkpoint_entries: number;
@@ -39,11 +42,6 @@ export type TournamentTrendScopePublication = {
   transfersState: string;
   rows: number;
 };
-
-function positiveInteger(value: unknown): number {
-  const number = Number(value);
-  return Number.isInteger(number) && number > 0 ? number : 0;
-}
 
 export function isRetryableTournamentTrendPublicationConflict(error: unknown): boolean {
   const seen = new Set<unknown>();
@@ -95,123 +93,109 @@ export async function publishTournamentTrendScope(
       async (tx) => {
         await tx`SELECT pg_advisory_xact_lock(hashtextextended(${`trends:${season.seasonId}:${tournamentId}:${eventId}`}, 0))`;
 
-        const auditRows = await tx<ScopeAudit[]>`
-      SELECT
-        count(*)::int AS expected_entries,
-        count(*) FILTER (WHERE picks.complete)::int AS complete_pick_entries,
-        count(*) FILTER (WHERE entry.transfers_synced_through_event_id >= ${eventId})::int AS transfer_checkpoint_entries
-      FROM competition.tournament_entries roster
-      JOIN competition.entries entry
-        ON entry.season_id = roster.season_id AND entry.entry_id = roster.entry_id
-      LEFT JOIN LATERAL (
-        SELECT count(*) = 15
-          AND min(pick.position) = 1
-          AND max(pick.position) = 15
-          AND count(*) FILTER (WHERE pick.is_captain) = 1
-          AND count(*) FILTER (WHERE pick.is_vice_captain) = 1 AS complete
-        FROM competition.entry_event_picks pick
-        WHERE pick.season_id = roster.season_id
-          AND pick.entry_id = roster.entry_id
-          AND pick.event_id = ${eventId}
-      ) picks ON true
-      WHERE roster.season_id = ${season.seasonId}
-        AND roster.tournament_id = ${tournamentId}
-        AND (entry.started_event IS NULL OR entry.started_event <= ${eventId})
-    `;
-        const audit = auditRows[0] ?? {
-          expected_entries: 0,
-          complete_pick_entries: 0,
-          transfer_checkpoint_entries: 0,
-        };
-        const expectedEntries = positiveInteger(audit.expected_entries);
-        const completePickEntries = positiveInteger(audit.complete_pick_entries);
-        const transferCheckpointEntries = positiveInteger(audit.transfer_checkpoint_entries);
-        // An empty roster is a confirmed absence of a prepared competition, not a
-        // complete observation. Keep it collecting so GraphQL cannot present an
-        // empty array as a measured zero-population trend.
-        const picksReady = expectedEntries > 0 && completePickEntries === expectedEntries;
-        const transfersReady = expectedEntries > 0 && transferCheckpointEntries === expectedEntries;
-
-        const sourceRows = await tx<
-          Array<{
-            source_watermark: Date | string | null;
-            roster_checksum: string;
-            player_metadata_checksum: string;
-          }>
-        >`
-      SELECT NULLIF(GREATEST(
-        COALESCE(max(pick.source_updated_at), '-infinity'::timestamptz),
-        COALESCE(max(entry.updated_at), '-infinity'::timestamptz),
-        COALESCE(max(transfer.updated_at), '-infinity'::timestamptz)
-      ), '-infinity'::timestamptz) AS source_watermark,
-      md5(COALESCE(string_agg(roster.entry_id::text, ',' ORDER BY roster.entry_id), '')) AS roster_checksum,
-      md5(COALESCE((
-        SELECT string_agg(
-          format('%s:%s:%s:%s', metadata.element_id, metadata.player_name, metadata.player_position, metadata.team_short_name),
-          ',' ORDER BY metadata.element_id
-        )
-        FROM (
-          SELECT DISTINCT elements.element_id,
-            COALESCE(NULLIF(concat_ws(' ', player.first_name, player.second_name), ''), player.web_name) AS player_name,
-            player.element_type AS player_position,
-            team.short_name AS team_short_name
-          FROM (
-            SELECT pick.element_id
+        const [scope] = await tx<ScopeSnapshot[]>`
+          WITH eligible AS (
+            SELECT roster.entry_id, entry.transfers_synced_through_event_id, entry.updated_at
+            FROM competition.tournament_entries roster
+            JOIN competition.entries entry
+              ON entry.season_id = roster.season_id AND entry.entry_id = roster.entry_id
+            WHERE roster.season_id = ${season.seasonId} AND roster.tournament_id = ${tournamentId}
+              AND (entry.started_event IS NULL OR entry.started_event <= ${eventId})
+          ), picks AS (
+            SELECT pick.entry_id, pick.position, pick.element_id, pick.multiplier,
+              pick.is_captain, pick.is_vice_captain, pick.source_updated_at
             FROM competition.entry_event_picks pick
-            JOIN competition.tournament_entries pick_roster
-              ON pick_roster.season_id = pick.season_id AND pick_roster.entry_id = pick.entry_id
+            JOIN eligible USING (entry_id)
             WHERE pick.season_id = ${season.seasonId} AND pick.event_id = ${eventId}
-              AND pick_roster.tournament_id = ${tournamentId}
-            UNION
-            SELECT transfer.element_in_id
+          ), transfers AS (
+            SELECT transfer.element_in_id, transfer.element_out_id, transfer.updated_at
             FROM competition.entry_event_transfers transfer
-            JOIN competition.tournament_entries in_roster
-              ON in_roster.season_id = transfer.season_id AND in_roster.entry_id = transfer.entry_id
+            JOIN eligible USING (entry_id)
             WHERE transfer.season_id = ${season.seasonId} AND transfer.event_id = ${eventId}
-              AND in_roster.tournament_id = ${tournamentId} AND transfer.element_in_id IS NOT NULL
-            UNION
-            SELECT transfer.element_out_id
-            FROM competition.entry_event_transfers transfer
-            JOIN competition.tournament_entries out_roster
-              ON out_roster.season_id = transfer.season_id AND out_roster.entry_id = transfer.entry_id
-            WHERE transfer.season_id = ${season.seasonId} AND transfer.event_id = ${eventId}
-              AND out_roster.tournament_id = ${tournamentId} AND transfer.element_out_id IS NOT NULL
-          ) elements
-          JOIN fpl.players player
-            ON player.season_id = ${season.seasonId} AND player.element_id = elements.element_id
-          JOIN fpl.teams team
-            ON team.season_id = player.season_id AND team.team_id = player.team_id
-        ) metadata
-      ), '')) AS player_metadata_checksum
-      FROM competition.tournament_entries roster
-      JOIN competition.entries entry
-        ON entry.season_id = roster.season_id AND entry.entry_id = roster.entry_id
-      LEFT JOIN competition.entry_event_picks pick
-        ON pick.season_id = roster.season_id AND pick.entry_id = roster.entry_id AND pick.event_id = ${eventId}
-      LEFT JOIN competition.entry_event_transfers transfer
-        ON transfer.season_id = roster.season_id AND transfer.entry_id = roster.entry_id AND transfer.event_id = ${eventId}
-      WHERE roster.season_id = ${season.seasonId} AND roster.tournament_id = ${tournamentId}
-    `;
-        const sourceWatermarkValue = sourceRows[0]?.source_watermark ?? new Date(0);
-        const sourceWatermark =
-          sourceWatermarkValue instanceof Date
-            ? sourceWatermarkValue
-            : new Date(sourceWatermarkValue);
-        if (!Number.isFinite(sourceWatermark.getTime())) {
+          ), complete AS (
+            SELECT entry_id FROM picks GROUP BY entry_id
+            HAVING count(*) = 15 AND min(position) = 1 AND max(position) = 15
+              AND count(*) FILTER (WHERE is_captain) = 1
+              AND count(*) FILTER (WHERE is_vice_captain) = 1
+          ), audit AS (
+            SELECT coalesce(array_agg(entry_id ORDER BY entry_id), '{}'::int[]) AS entry_ids,
+              count(*)::int AS expected_entries,
+              (SELECT count(*)::int FROM complete) AS complete_pick_entries,
+              count(*) FILTER (WHERE transfers_synced_through_event_id >= ${eventId})::int AS transfer_checkpoint_entries,
+              coalesce(greatest(max(updated_at), (SELECT max(source_updated_at) FROM picks),
+                (SELECT max(updated_at) FROM transfers)), 'epoch'::timestamptz)::text AS source_watermark
+            FROM eligible
+          ), pick_totals AS (
+            SELECT element_id, count(*)::int AS selected_count,
+              sum(multiplier)::int AS effective_selection_count,
+              count(*) FILTER (WHERE is_captain)::int AS captain_count,
+              count(*) FILTER (WHERE is_vice_captain)::int AS vice_captain_count
+            FROM picks GROUP BY element_id
+          ), transfer_totals AS (
+            SELECT element_id,
+              count(*) FILTER (WHERE incoming)::int AS transfer_in_count,
+              count(*) FILTER (WHERE NOT incoming)::int AS transfer_out_count
+            FROM transfers
+            CROSS JOIN LATERAL (VALUES (element_in_id, true), (element_out_id, false)) AS moves(element_id, incoming)
+            WHERE element_id IS NOT NULL
+            GROUP BY element_id
+          ), trend_rows AS (
+            SELECT totals.element_id,
+              coalesce(selected_count, 0) AS selected_count,
+              coalesce(effective_selection_count, 0) AS effective_selection_count,
+              coalesce(captain_count, 0) AS captain_count,
+              coalesce(vice_captain_count, 0) AS vice_captain_count,
+              CASE WHEN transfer_checkpoint_entries = expected_entries THEN coalesce(transfer_in_count, 0) END AS transfer_in_count,
+              CASE WHEN transfer_checkpoint_entries = expected_entries THEN coalesce(transfer_out_count, 0) END AS transfer_out_count,
+              coalesce(nullif(concat_ws(' ', player.first_name, player.second_name), ''), player.web_name) AS player_name,
+              player.element_type AS player_position, team.short_name AS team_short_name
+            FROM (pick_totals FULL JOIN transfer_totals USING (element_id)) totals
+            JOIN fpl.players player ON player.season_id = ${season.seasonId} AND player.element_id = totals.element_id
+            JOIN fpl.teams team ON team.season_id = player.season_id AND team.team_id = player.team_id
+            CROSS JOIN audit
+            WHERE expected_entries > 0 AND complete_pick_entries = expected_entries
+          )
+          SELECT audit.*, coalesce((SELECT json_agg(r ORDER BY element_id) FROM trend_rows r), '[]'::json) AS trend_rows
+          FROM audit
+        `;
+        const {
+          expected_entries: expectedEntries,
+          complete_pick_entries: completePickEntries,
+          transfer_checkpoint_entries: transferCheckpointEntries,
+          trend_rows: trendRows,
+        } = scope;
+        if (!Number.isFinite(Date.parse(scope.source_watermark))) {
           throw new Error('Tournament Trends source watermark is invalid');
         }
-        const rosterChecksum = sourceRows[0]?.roster_checksum ?? 'd41d8cd98f00b204e9800998ecf8427e';
-        const playerMetadataChecksum =
-          sourceRows[0]?.player_metadata_checksum ?? 'd41d8cd98f00b204e9800998ecf8427e';
+        const picksReady = expectedEntries > 0 && completePickEntries === expectedEntries;
+        const transfersReady = expectedEntries > 0 && transferCheckpointEntries === expectedEntries;
+        const publicationState = picksReady ? 'READY' : 'COLLECTING';
+        const ownershipState = picksReady ? 'READY' : 'NOT_READY';
+        const transfersState = transfersReady ? 'READY' : 'NOT_READY';
+
+        // The sorted roster and the exact rows written below define this revision.
+        // Observation times can advance without changing any published value.
         const checksum = createHash('sha256')
           .update(
-            `${season.seasonId}:${tournamentId}:${eventId}:${expectedEntries}:${completePickEntries}:${transferCheckpointEntries}:${sourceWatermark.toISOString()}:${rosterChecksum}:${playerMetadataChecksum}`,
+            JSON.stringify({
+              seasonId: season.seasonId,
+              tournamentId,
+              eventId,
+              entryIds: scope.entry_ids,
+              expectedEntries,
+              completePickEntries,
+              transferCheckpointEntries,
+              publicationState,
+              ownershipState,
+              transfersState,
+              trendRows,
+            }),
           )
           .digest('hex');
         const validationRows = await tx<Array<{ validated_at: Date | string }>>`
       SELECT clock_timestamp() AS validated_at
     `;
-        const validatedAt = new Date(String(validationRows[0]?.validated_at ?? ''));
+        const validatedAt = new Date(validationRows[0].validated_at);
         if (!Number.isFinite(validatedAt.getTime())) {
           throw new Error('Tournament Trends validation clock is invalid');
         }
@@ -247,8 +231,8 @@ export async function publishTournamentTrendScope(
             publicationState: existing[0].publication_state,
             isActive: existing[0].is_active,
             validatedAt,
-            ownershipState: picksReady ? 'READY' : 'NOT_READY',
-            transfersState: transfersReady ? 'READY' : 'NOT_READY',
+            ownershipState,
+            transfersState,
             rows: 0,
           };
         }
@@ -259,9 +243,6 @@ export async function publishTournamentTrendScope(
       WHERE season_id = ${season.seasonId} AND tournament_id = ${tournamentId} AND event_id = ${eventId}
     `;
         const revision = Number(revisionRows[0]?.revision ?? 1);
-        const publicationState = picksReady ? 'READY' : 'COLLECTING';
-        const ownershipState = picksReady ? 'READY' : 'NOT_READY';
-        const transfersState = transfersReady ? 'READY' : 'NOT_READY';
         const publishedAt = picksReady ? validatedAt.toISOString() : null;
         const inserted = await tx<Array<{ publication_id: number }>>`
       INSERT INTO reporting.tournament_selection_stat_publications (
@@ -271,7 +252,7 @@ export async function publishTournamentTrendScope(
         vice_captaincy_state, transfers_state, published_at
       ) VALUES (
         ${season.seasonId}, ${tournamentId}, ${eventId}, ${revision}, ${publicationState}, false,
-        ${sourceWatermark.toISOString()}::timestamptz, ${checksum}, ${expectedEntries}, ${completePickEntries},
+        ${scope.source_watermark}::text::timestamptz, ${checksum}, ${expectedEntries}, ${completePickEntries},
         ${transferCheckpointEntries}, ${ownershipState}, ${ownershipState},
         ${ownershipState}, ${transfersState}, ${publishedAt}::timestamptz
       ) RETURNING publication_id
@@ -279,69 +260,6 @@ export async function publishTournamentTrendScope(
         const publicationId = Number(inserted[0].publication_id);
         let rows = 0;
         if (picksReady) {
-          const trendRows = await tx<TrendRow[]>`
-        WITH eligible AS (
-          SELECT roster.entry_id
-          FROM competition.tournament_entries roster
-          JOIN competition.entries entry
-            ON entry.season_id = roster.season_id AND entry.entry_id = roster.entry_id
-          WHERE roster.season_id = ${season.seasonId} AND roster.tournament_id = ${tournamentId}
-            AND (entry.started_event IS NULL OR entry.started_event <= ${eventId})
-        ), transfer_counts AS (
-          SELECT element_in_id AS element_id, count(*)::int AS transfer_in_count, 0::int AS transfer_out_count
-          FROM competition.entry_event_transfers transfer
-          JOIN eligible ON eligible.entry_id = transfer.entry_id
-          WHERE transfer.season_id = ${season.seasonId} AND transfer.event_id = ${eventId}
-            AND transfer.element_in_id IS NOT NULL
-          GROUP BY element_in_id
-          UNION ALL
-          SELECT element_out_id AS element_id, 0::int, count(*)::int
-          FROM competition.entry_event_transfers transfer
-          JOIN eligible ON eligible.entry_id = transfer.entry_id
-          WHERE transfer.season_id = ${season.seasonId} AND transfer.event_id = ${eventId}
-            AND transfer.element_out_id IS NOT NULL
-          GROUP BY element_out_id
-        ), transfer_totals AS (
-          SELECT element_id, sum(transfer_in_count)::int AS transfer_in_count,
-            sum(transfer_out_count)::int AS transfer_out_count
-          FROM transfer_counts GROUP BY element_id
-        ), pick_totals AS (
-          SELECT pick.element_id,
-            count(*)::int AS selected_count,
-            sum(pick.multiplier)::int AS effective_selection_count,
-            count(*) FILTER (WHERE pick.is_captain)::int AS captain_count,
-            count(*) FILTER (WHERE pick.is_vice_captain)::int AS vice_captain_count
-          FROM eligible
-          JOIN competition.entry_event_picks pick
-            ON pick.season_id = ${season.seasonId} AND pick.entry_id = eligible.entry_id AND pick.event_id = ${eventId}
-          GROUP BY pick.element_id
-        ), element_ids AS (
-          SELECT element_id FROM pick_totals
-          UNION
-          SELECT element_id FROM transfer_totals
-        )
-        SELECT element_ids.element_id,
-          COALESCE(pick_totals.selected_count, 0)::int AS selected_count,
-          COALESCE(pick_totals.effective_selection_count, 0)::int AS effective_selection_count,
-          COALESCE(pick_totals.captain_count, 0)::int AS captain_count,
-          COALESCE(pick_totals.vice_captain_count, 0)::int AS vice_captain_count,
-          CASE WHEN ${transfersReady} THEN COALESCE(max(transfer_totals.transfer_in_count), 0)::int ELSE NULL END AS transfer_in_count,
-          CASE WHEN ${transfersReady} THEN COALESCE(max(transfer_totals.transfer_out_count), 0)::int ELSE NULL END AS transfer_out_count,
-          COALESCE(NULLIF(concat_ws(' ', player.first_name, player.second_name), ''), player.web_name) AS player_name,
-          player.element_type AS player_position,
-          team.short_name AS team_short_name
-        FROM element_ids
-        LEFT JOIN pick_totals ON pick_totals.element_id = element_ids.element_id
-        JOIN fpl.players player
-          ON player.season_id = ${season.seasonId} AND player.element_id = element_ids.element_id
-        JOIN fpl.teams team
-          ON team.season_id = player.season_id AND team.team_id = player.team_id
-        LEFT JOIN transfer_totals ON transfer_totals.element_id = element_ids.element_id
-        GROUP BY element_ids.element_id, pick_totals.selected_count, pick_totals.effective_selection_count,
-          pick_totals.captain_count, pick_totals.vice_captain_count,
-          player.first_name, player.second_name, player.web_name, player.element_type, team.short_name
-        ORDER BY element_ids.element_id
-      `;
           for (const row of trendRows) {
             await tx`
           INSERT INTO reporting.tournament_selection_stat_rows (

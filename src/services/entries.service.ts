@@ -33,6 +33,7 @@ import {
   clearEntryCheckpointDesiredV2,
   entryLiveInputFromFplPicks,
   isEntryPublicationActiveAndCheckpointedV2,
+  isEntryPublicationActiveV2,
   markEntryPublicationCheckpointedV2,
   publishEntryLiveFinalResultV2,
   publishEntryLiveInputV2,
@@ -178,8 +179,8 @@ async function readDurablePreservedEntryPicksBase(
   season: FplSeasonRef,
   entryId: number,
   eventId: number,
+  head: EntryEventPickHeadMetadata | null,
 ): Promise<PreservedEntryPicksBase | null> {
-  const head = await entryEventPicksRepository.findHead(season, entryId, eventId);
   // A first live-picks canary has no durable head yet.  Its validated provider
   // response is the only available deadline base and must be admitted instead
   // of being mistaken for a cache-repair failure.
@@ -244,48 +245,53 @@ export async function checkpointEntryLiveInputV2(
   // generation only. Never reconstruct or persist an older fallback.
   if (candidate.servedFrom !== 'REDIS_CURRENT') return 'missing';
 
-  // A successful checkpoint clears the desired pointer after the Redis
-  // manifest has been fenced to the exact durable head.  Audits can therefore
-  // legitimately observe an active publication with no pending obligation.
-  // Treat that marker as an idempotent success instead of re-writing every
-  // already durable entry (or reporting a false missing input).
-  if (!desired && candidate.publication.checkpointedAt !== null) {
-    const durableHead = await entryEventPicksRepository.findHead(season, entryId, eventId);
-    const durableHeadMatchesCandidate =
-      durableHead !== null &&
-      durableHead.rowCount === 15 &&
-      durableHead.state === 'COMPLETE' &&
-      durableHead.publicationId === candidate.publication.publicationId &&
-      durableHead.generation === candidate.publication.generation;
-    if (durableHeadMatchesCandidate) {
-      return (await isEntryPublicationActiveAndCheckpointedV2(candidate.publication, redisClient))
-        ? 'checkpointed'
-        : 'missing';
-    }
+  const durableHeadMatchesCandidate = (head: EntryEventPickHeadMetadata | null) =>
+    head !== null &&
+    head.entryId === entryId &&
+    head.rowCount === 15 &&
+    head.state === 'COMPLETE' &&
+    head.publicationId === candidate.publication.publicationId &&
+    head.generation === candidate.publication.generation &&
+    head.picksBaseRevision === candidate.input.picksBase.revision &&
+    head.contentSha256 === entryLivePicksBaseCheckpointHash(candidate.input) &&
+    exactTimestamp(head.sourceCheckedAtExact ?? head.sourceCheckedAt) ===
+      exactTimestamp(candidate.publication.sourceCheckedAt) &&
+    contentHash(head.inputPayload) === candidate.publication.item.sha256;
+
+  if (
+    !desired &&
+    candidate.publication.checkpointedAt !== null &&
+    durableHeadMatchesCandidate(await entryEventPicksRepository.findHead(season, entryId, eventId))
+  ) {
+    return (await isEntryPublicationActiveAndCheckpointedV2(candidate.publication, redisClient))
+      ? 'checkpointed'
+      : 'missing';
   }
   // A provider write can publish before its asynchronous durable checkpoint
   // obligation is visible to this worker. Re-create the obligation from the
   // one active candidate so the normal generation/identity checks and
   // PostgreSQL fence below can complete the exact publication.
-  if (!desired)
-    desired = await setEntryCheckpointDesiredV2(candidate.publication, new Date(), redisClient);
-
-  if (candidate.publication.generation < desired.generation) return 'missing';
   if (
-    candidate.publication.generation === desired.generation &&
-    candidate.publication.publicationId !== desired.publicationId
+    !desired ||
+    candidate.publication.generation > desired.generation ||
+    (candidate.publication.generation === desired.generation &&
+      candidate.publication.publicationId === desired.publicationId &&
+      candidate.publication.sourceCheckedAt !== desired.sourceCheckedAt)
   ) {
-    return 'missing';
-  }
-  if (candidate.publication.generation > desired.generation) {
     desired = await setEntryCheckpointDesiredV2(candidate.publication, new Date(), redisClient);
   }
+  if (
+    candidate.publication.generation !== desired.generation ||
+    candidate.publication.publicationId !== desired.publicationId ||
+    candidate.publication.sourceCheckedAt !== desired.sourceCheckedAt
+  )
+    return 'missing';
 
   const sourceCheckedAt = candidate.publication.sourceCheckedAt;
   if (!Number.isFinite(new Date(sourceCheckedAt).getTime())) return 'missing';
   const checkpointedAt = new Date();
   const picks = rawPicksFromEntryLiveInput(candidate.input);
-  await withMutationScopes(
+  const active = await withMutationScopes(
     {
       queueName: 'entry-sync',
       jobName: 'entry-picks',
@@ -294,6 +300,8 @@ export async function checkpointEntryLiveInputV2(
     },
     () =>
       withEntrySeasonSyncTransaction(season, entryId, async (tx) => {
+        // Recheck after waiting for the entry lock, before touching durable facts.
+        if (!(await isEntryPublicationActiveV2(candidate.publication, redisClient))) return false;
         await createEntryEventPicksRepository(tx).upsertFromPicks(
           season,
           entryId,
@@ -309,23 +317,16 @@ export async function checkpointEntryLiveInputV2(
             checkpointedAt,
           },
         );
+        return true;
       }),
   );
+  if (!active) return 'missing';
   // The repository deliberately reports no-op writes as successful at the
   // transaction boundary. Re-read the durable head after commit and fence the
   // Redis checkpoint marker on the exact publication identity; otherwise a
   // rejected stale/conflicting write could be advertised as checkpointed.
   const durableHead = await entryEventPicksRepository.findHead(season, entryId, eventId);
-  if (
-    durableHead === null ||
-    durableHead.rowCount !== 15 ||
-    durableHead.state !== 'COMPLETE' ||
-    durableHead.publicationId !== candidate.publication.publicationId ||
-    durableHead.generation !== candidate.publication.generation ||
-    durableHead.picksBaseRevision !== candidate.input.picksBase.revision
-  ) {
-    return 'missing';
-  }
+  if (!durableHeadMatchesCandidate(durableHead)) return 'missing';
   const marked = await markEntryPublicationCheckpointedV2(
     candidate.publication,
     checkpointedAt,
@@ -350,7 +351,8 @@ async function ensureEntryLiveCheckpoint(
     if (
       existingDesired === null ||
       existingDesired.publicationId !== publication.publicationId ||
-      existingDesired.generation !== publication.generation
+      existingDesired.generation !== publication.generation ||
+      existingDesired.sourceCheckedAt !== publication.sourceCheckedAt
     ) {
       await setEntryCheckpointDesiredV2(publication);
     }
@@ -398,7 +400,7 @@ export async function persistEntryEventPicksResponse(
   // Keep the source boundary at PostgreSQL precision when the caller has one;
   // retry fences can differ by microseconds even though JavaScript Dates do
   // not. Callers without a boundary retain the local completion fallback.
-  const sourceCheckedAt = syncedAt ? exactTimestamp(syncedAt) : new Date().toISOString();
+  const sourceCheckedAt = exactTimestamp(syncedAt ?? new Date());
   if (!isEntryPicksPayloadForEvent(picks, eventId)) {
     throw new Error(
       `Refusing entry picks for an unexpected event for entry ${entryId}, event ${eventId}`,
@@ -420,9 +422,14 @@ export async function persistEntryEventPicksResponse(
   const observedCurrent =
     observedExisting?.servedFrom === 'REDIS_CURRENT' ? observedExisting : null;
   let existing = observedCurrent;
+  const preserveBase =
+    options?.preserveExistingPicksBase === true && options?.preservedPicksBase === undefined;
+  let durableHead = preserveBase
+    ? await entryEventPicksRepository.findHead(season, entryId, eventId)
+    : undefined;
   const durablePreservedBase =
-    options?.preserveExistingPicksBase === true && options?.preservedPicksBase === undefined
-      ? await readDurablePreservedEntryPicksBase(season, entryId, eventId)
+    durableHead !== undefined
+      ? await readDurablePreservedEntryPicksBase(season, entryId, eventId, durableHead)
       : null;
   if (
     existing !== null &&
@@ -630,28 +637,29 @@ export async function persistEntryEventPicksResponse(
     existing !== null &&
     existing.input.finalResult !== null &&
     entryLivePicksBaseContentHash(existing.input) === entryLivePicksBaseContentHash(input);
-  let generationFloor: number | undefined;
-  let generationNeedsRepair = false;
-  if (existing !== null && (sameBaseWithFinalResult || sameInput)) {
+  // A missing pointer (including previous-only reads) must not erase the
+  // durable source or semantic identity. Reuse the generation-floor read.
+  if (durableHead === undefined) {
     try {
-      const durableHead = await entryEventPicksRepository.findHead(season, entryId, eventId);
-      if (durableHead) {
-        generationNeedsRepair =
-          durableHead.generation > existing.publication.generation ||
-          (durableHead.generation === existing.publication.generation &&
-            durableHead.publicationId !== existing.publication.publicationId);
-        generationFloor = durableHead.generation;
-      }
+      durableHead = await entryEventPicksRepository.findHead(season, entryId, eventId);
     } catch (error) {
-      // Redis remains the serving boundary. A later sync retries this lookup
-      // before accepting an unchanged input as fully repaired.
-      logError('Entry V2 durable generation repair lookup unavailable', error, {
+      logError('Entry V2 durable generation lookup unavailable', error, {
         season: season.seasonCode,
         entryId,
         eventId,
       });
     }
   }
+  const generationNeedsRepair =
+    existing !== null &&
+    durableHead != null &&
+    (isFreshnessBoundaryNewer(
+      existing.publication.sourceCheckedAt,
+      durableHead.sourceCheckedAtExact ?? durableHead.sourceCheckedAt,
+    ) ||
+      durableHead.generation > existing.publication.generation ||
+      (durableHead.generation === existing.publication.generation &&
+        durableHead.publicationId !== existing.publication.publicationId));
   if (sameBaseWithFinalResult && !generationNeedsRepair) {
     if (desired || existing!.publication.checkpointedAt === null) {
       await ensureEntryLiveCheckpoint(season, eventId, entryId, existing!.publication, desired);
@@ -691,26 +699,7 @@ export async function persistEntryEventPicksResponse(
     }
     return { entryId, eventId, changed: false };
   }
-  if (generationFloor === undefined) {
-    try {
-      // Redis can lose both the pointer and sequence during a rebuild while
-      // the durable V2 head remains authoritative. Seed a replacement above
-      // that head so the checkpoint fence can make progress instead of
-      // retrying an equal/older generation forever.
-      generationFloor =
-        (await entryEventPicksRepository.findHead(season, entryId, eventId))?.generation ?? 0;
-    } catch (error) {
-      // Redis remains the serving boundary. If PostgreSQL is unavailable, let
-      // the publication proceed and let the checkpoint/reconciler retry with a
-      // durable generation floor once the database is reachable.
-      logError('Entry V2 durable generation floor unavailable', error, {
-        season: season.seasonCode,
-        entryId,
-        eventId,
-      });
-    }
-  }
-  if (generationFloor === undefined) {
+  if (durableHead === undefined) {
     throw new CacheError(
       'Entry V2 publication requires a durable generation floor before cache rebuild',
       'LIVE_V2_ENTRY_GENERATION_FLOOR_UNAVAILABLE',
@@ -728,18 +717,70 @@ export async function persistEntryEventPicksResponse(
     input.finalResult !== null &&
     currentFinalPublication !== null &&
     finalizationCorrectionBoundary !== undefined &&
-    exactTimestamp(finalizationCorrectionBoundary) === currentFinalPublication.sourceCheckedAt;
+    exactTimestamp(finalizationCorrectionBoundary) ===
+      exactTimestamp(currentFinalPublication.sourceCheckedAt);
   const publicationSourceCheckedAt = sameFinalizationBoundary
-    ? currentFinalPublication!.sourceCheckedAt
+    ? exactTimestamp(currentFinalPublication!.sourceCheckedAt)
     : sourceCheckedAt;
+  const scope = { season: season.seasonCode, eventId, entryId };
+  let publicationInput = input;
+  if (
+    observedCurrent === null &&
+    desired &&
+    isFreshnessBoundaryNewer(publicationSourceCheckedAt, desired.sourceCheckedAt)
+  ) {
+    return { entryId, eventId, changed: false };
+  }
+  if (durableHead) {
+    const acceptedAt = exactTimestamp(
+      durableHead.sourceCheckedAtExact ?? durableHead.sourceCheckedAt,
+    );
+    const accepted = durableHead.inputPayload;
+    const validInput = validateEntryLiveInputV2(accepted, scope);
+    if (
+      publicationSourceCheckedAt < acceptedAt ||
+      (validInput && accepted.finalResult !== null && input.finalResult === null) ||
+      (publicationSourceCheckedAt === acceptedAt &&
+        (durableHead.contentSha256 !== entryLivePicksBaseCheckpointHash(input) ||
+          (accepted !== null &&
+            !sameFinalizationBoundary &&
+            (!validInput ||
+              entryLiveInputContentHash(accepted) !== entryLiveInputContentHash(input)))))
+    ) {
+      return { entryId, eventId, changed: false };
+    }
+    if (
+      validInput &&
+      entryLivePicksBaseContentHash(accepted) === entryLivePicksBaseContentHash(input)
+    ) {
+      publicationInput = {
+        ...input,
+        picksBase: { ...input.picksBase, contentUpdatedAt: accepted.picksBase.contentUpdatedAt },
+      };
+    }
+  } else if (observedCurrent === null) {
+    // A legacy or interrupted write can leave facts without their head.
+    // Only read rows capable of rejecting this observation, never the event.
+    const rows = await entryEventPicksRepository.findLiveInputPickRowsByEventAndEntryIds(
+      season,
+      eventId,
+      [entryId],
+      publicationSourceCheckedAt,
+    );
+    if (
+      rows.length &&
+      (rows.some((row) => row.sourceAfterFence) ||
+        durableLiveInputContentHash(rows) !== entryLivePicksBaseCheckpointHash(input))
+    ) {
+      return { entryId, eventId, changed: false };
+    }
+  }
   const publication = await publishEntryLiveInputV2({
-    season: season.seasonCode,
-    eventId,
-    entryId,
-    input,
+    ...scope,
+    input: publicationInput,
     sourceCheckedAt: publicationSourceCheckedAt,
     preserveSourceCheckedAtPrecision: true,
-    generationFloor,
+    generationFloor: Math.max(durableHead?.generation ?? 0, desired?.generation ?? 0),
     ...(finalizationCorrectionBoundary ? { finalizationCorrectionBoundary } : {}),
     ...(sameFinalizationBoundary
       ? {
@@ -1502,8 +1543,8 @@ function buildFinalEntryLiveInputFromCheckpoint(
   rows: readonly EntryLiveInputPickRow[],
   head: EntryEventPickHeadMetadata,
   result: DbEntryEventResult | undefined,
-  dataCheckedAt: Date,
-): EntryLiveInputV2 | null {
+  dataCheckedAt: Date | string,
+): { input: EntryLiveInputV2; sourceCheckedAt: Date | string } | null {
   if (!result) return null;
   if (
     head.entryId !== entryId ||
@@ -1562,11 +1603,21 @@ function buildFinalEntryLiveInputFromCheckpoint(
     !automaticSubs ||
     !richSyncedAt ||
     !Number.isFinite(richSyncedAt.getTime()) ||
-    richSyncedAt.getTime() < dataCheckedAt.getTime()
+    richSyncedAt.getTime() < new Date(dataCheckedAt).getTime()
   ) {
     return null;
   }
-  const dataCheckedAtIso = dataCheckedAt.toISOString();
+  // A cache-only replay must keep the accepted FINAL and its exact source.
+  // The hydrated result Date has already lost its microseconds.
+  const acceptedAt = head.sourceCheckedAtExact ?? head.sourceCheckedAt;
+  if (
+    baseInput.finalResult &&
+    !isFreshnessBoundaryNewer(acceptedAt, dataCheckedAt) &&
+    finalEntryMatchesResult(baseInput, result)
+  ) {
+    return { input: baseInput, sourceCheckedAt: acceptedAt };
+  }
+  const dataCheckedAtIso = new Date(dataCheckedAt).toISOString();
   const multipliers = finalPicks.map((pick) => ({
     element: pick.element,
     multiplier: pick.multiplier,
@@ -1601,7 +1652,7 @@ function buildFinalEntryLiveInputFromCheckpoint(
     },
   };
   return validateEntryLiveInputV2(input, { season: season.seasonCode, eventId, entryId })
-    ? input
+    ? { input, sourceCheckedAt: richSyncedAt }
     : null;
 }
 
@@ -1652,16 +1703,17 @@ export async function rebuildFinalEntryLiveInputsV2(
     const head = headsByEntry.get(entryId);
     const result = resultsByEntry.get(entryId);
     if (!head || !result) continue;
-    const input = buildFinalEntryLiveInputFromCheckpoint(
+    const recovered = buildFinalEntryLiveInputFromCheckpoint(
       season,
       eventId,
       entryId,
       rowsByEntry.get(entryId) ?? [],
       head,
       result,
-      boundary,
+      dataCheckedAt,
     );
-    if (!input) continue;
+    if (!recovered) continue;
+    const { input, sourceCheckedAt } = recovered;
     try {
       if (finalizationCorrectionBoundary !== undefined) {
         await assertCurrentFinalizationBoundary(
@@ -1676,7 +1728,8 @@ export async function rebuildFinalEntryLiveInputsV2(
         eventId,
         entryId,
         input,
-        sourceCheckedAt: result.richSyncedAt!,
+        sourceCheckedAt,
+        preserveSourceCheckedAtPrecision: true,
         generationFloor: head.generation,
         finalizationCorrectionBoundary,
         redis,
