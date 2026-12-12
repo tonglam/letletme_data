@@ -216,8 +216,8 @@ test('resolved repair wakes headless reviews and preserves failure history and r
     await sql`INSERT INTO competition.tournament_review_obligations
       (season_id,tournament_id,event_id,format,state,eligible_at,first_eligible_at,
        next_attempt_at,last_attempt_at,execution_attempts,source_rechecks,degraded_at,last_error_code,repair_issue_id)
-      VALUES (${season.seasonId},${tournamentId},${eventId},'POINTS',${state},'2026-09-01','2026-09-01',
-        clock_timestamp()+interval '1 hour','2026-09-02',2,39,'2026-09-03',
+      VALUES (${season.seasonId},${tournamentId},${eventId},'POINTS',${state},'2026-09-01T00:00:00Z','2026-09-01T00:00:00Z',
+        clock_timestamp()+interval '1 hour','2026-09-02T00:00:00Z',2,39,'2026-09-03T00:00:00Z',
         ${eventId === 4 ? 'EXECUTION_FAILED' : 'TOURNAMENT_REVIEW_SOURCE_NOT_READY'},${issueId})`;
   }
   expect(await wakeTournamentReviewsAfterResolvedRepair(season)).toEqual([]);

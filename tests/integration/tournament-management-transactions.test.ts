@@ -151,9 +151,17 @@ test('roster retry intent creates a committed marker that fences old queue claim
         old!.setupProgressUpdatedAt,
       ),
     ).toBe(false);
-    expect(await tournamentRosterRepository.markSyncProcessingIfMarker(season, id, marker)).toBe(
-      true,
-    );
+    const [markers] = await observer`
+      SELECT to_char(setup_progress_updated_at AT TIME ZONE 'Australia/Perth','YYYY-MM-DD HH24:MI:SS.US') || '+08' AS same,
+        to_char((setup_progress_updated_at - interval '1 microsecond') AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS.US') || '+00' AS stale
+      FROM competition.tournaments WHERE season_id=${season.seasonId} AND tournament_id=${id}
+    `;
+    expect(
+      await tournamentRosterRepository.markSyncProcessingIfMarker(season, id, markers!.stale),
+    ).toBe(false);
+    expect(
+      await tournamentRosterRepository.markSyncProcessingIfMarker(season, id, markers!.same),
+    ).toBe(true);
     expect(
       await tournamentRosterRepository.markSyncFailedIfOwned(
         season,
