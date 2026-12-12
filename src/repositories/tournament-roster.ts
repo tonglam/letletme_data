@@ -117,7 +117,7 @@ export const tournamentRosterRepository = {
           setup_status AS "setupStatus",
           setup_phase AS "setupPhase",
           standings_ready_at::text AS "standingsReadyAt",
-          setup_progress_updated_at::text AS "setupProgressUpdatedAt",
+          (setup_progress_updated_at AT TIME ZONE 'UTC')::text || '+00' AS "setupProgressUpdatedAt",
           official_schedule_locked_at::text AS "officialScheduleLockedAt",
           total_team_num AS "totalTeamNum",
           group_mode AS "groupMode",
@@ -173,7 +173,7 @@ export const tournamentRosterRepository = {
           setup_status AS "setupStatus",
           setup_phase AS "setupPhase",
           standings_ready_at::text AS "standingsReadyAt",
-          setup_progress_updated_at::text AS "setupProgressUpdatedAt",
+          (setup_progress_updated_at AT TIME ZONE 'UTC')::text || '+00' AS "setupProgressUpdatedAt",
           official_schedule_locked_at::text AS "officialScheduleLockedAt",
           total_team_num AS "totalTeamNum",
           group_mode AS "groupMode",
@@ -276,7 +276,7 @@ export const tournamentRosterRepository = {
           WHERE points.season_id = tournament.season_id
             AND points.tournament_id = tournament.tournament_id
         )
-      RETURNING setup_progress_updated_at::text AS marker
+      RETURNING (setup_progress_updated_at AT TIME ZONE 'UTC')::text || '+00' AS marker
     `;
     return rows[0]?.marker ?? null;
   },
@@ -301,7 +301,7 @@ export const tournamentRosterRepository = {
         AND state = 'active'
         AND roster_sync_status = 'failed'
         AND official_schedule_locked_at IS NULL
-        AND setup_progress_updated_at::text = ${expectedMarker}
+        AND setup_progress_updated_at = ${expectedMarker}::text::timestamptz
         AND NOT EXISTS (
           SELECT 1
           FROM competition.tournament_battle_group_results battle
@@ -331,7 +331,7 @@ export const tournamentRosterRepository = {
           roster_sync_error = NULL, setup_progress_updated_at = clock_timestamp(), updated_at = clock_timestamp()
       WHERE season_id = ${season.seasonId} AND tournament_id = ${tournamentId}
         AND roster_mode = 'official_sync' AND state <> 'finished'
-      RETURNING setup_progress_updated_at::text AS marker
+      RETURNING (setup_progress_updated_at AT TIME ZONE 'UTC')::text || '+00' AS marker
     `;
     if (!rows[0])
       throw new DatabaseError(
@@ -371,10 +371,7 @@ export const tournamentRosterRepository = {
       WHERE season_id = ${season.seasonId}
         AND tournament_id = ${tournamentId}
         AND state <> 'finished'
-        AND (
-          (${expectedMarker}::timestamptz IS NULL AND setup_progress_updated_at IS NULL)
-          OR setup_progress_updated_at::text = ${expectedMarker}
-        )
+        AND setup_progress_updated_at IS NOT DISTINCT FROM ${expectedMarker}::text::timestamptz
         AND (
           ${expectedRosterSyncStatus ?? null}::competition.tournament_setup_status IS NULL
           OR roster_sync_status = ${expectedRosterSyncStatus ?? null}::competition.tournament_setup_status
@@ -411,7 +408,7 @@ export const tournamentRosterRepository = {
       SET roster_sync_status = 'failed', roster_sync_error = ${internalError}, updated_at = now()
       WHERE season_id = ${season.seasonId} AND tournament_id = ${tournamentId}
         AND roster_sync_execution_id = ${owner.executionId}::uuid
-        AND setup_progress_updated_at IS NOT DISTINCT FROM ${owner.setupProgressUpdatedAt}::timestamptz
+        AND setup_progress_updated_at IS NOT DISTINCT FROM ${owner.setupProgressUpdatedAt}::text::timestamptz
         AND state = ${owner.state} AND roster_mode = ${owner.rosterMode}
         AND roster_sync_status IS NOT DISTINCT FROM ${owner.rosterSyncStatus}
         AND setup_status = ${owner.setupStatus} AND setup_phase = ${owner.setupPhase}
@@ -495,7 +492,7 @@ export const tournamentRosterRepository = {
       WHERE season_id = ${season.seasonId}
         AND tournament_id = ${tournamentId}
         AND state = 'inactive'
-      RETURNING setup_progress_updated_at::text AS marker
+      RETURNING (setup_progress_updated_at AT TIME ZONE 'UTC')::text || '+00' AS marker
     `;
     if (rows.length !== 1 || !rows[0]?.marker) {
       throw new DatabaseError('Tournament resume marker was not written.', 'TOURNAMENT_NOT_FOUND');
@@ -550,7 +547,7 @@ export const tournamentRosterRepository = {
             AND setup_status = 'processing'
           )
         )
-        ${marker ? client`AND setup_progress_updated_at::text = ${marker}` : client``}
+        ${marker ? client`AND setup_progress_updated_at = ${marker}::text::timestamptz` : client``}
       RETURNING tournament_id AS "tournamentId"
     `;
     return rows.length === 1;
@@ -596,6 +593,7 @@ export const tournamentRosterRepository = {
             rosterSyncStatus: 'pending' | 'processing' | 'ready' | 'failed' | null;
             groupMode: GroupMode;
             setupProgressUpdatedAt: string | null;
+            markerMatches: boolean;
             officialScheduleLockedAt: string | null;
             totalTeamNum: number;
           }>
@@ -611,7 +609,8 @@ export const tournamentRosterRepository = {
             roster_mode AS "rosterMode",
             roster_sync_status AS "rosterSyncStatus",
             group_mode AS "groupMode",
-            setup_progress_updated_at::text AS "setupProgressUpdatedAt",
+            (setup_progress_updated_at AT TIME ZONE 'UTC')::text || '+00' AS "setupProgressUpdatedAt",
+            setup_progress_updated_at IS NOT DISTINCT FROM ${options?.expectedProgressMarker ?? null}::text::timestamptz AS "markerMatches",
             official_schedule_locked_at::text AS "officialScheduleLockedAt",
             total_team_num AS "totalTeamNum"
           FROM competition.tournaments
@@ -691,8 +690,7 @@ export const tournamentRosterRepository = {
             ) AS exists
           `;
           const markerMatches =
-            options.expectedProgressMarker !== undefined &&
-            current.setupProgressUpdatedAt === options.expectedProgressMarker;
+            options.expectedProgressMarker !== undefined && current.markerMatches;
           if (
             !markerMatches ||
             !isUnlockedOfficialH2HRosterRecoveryState(
@@ -725,7 +723,7 @@ export const tournamentRosterRepository = {
                 roster_last_synced_at = now(),
                 setup_progress_updated_at = CASE
                   WHEN ${options?.expectedProgressMarker !== undefined}
-                    THEN ${options?.expectedProgressMarker ?? null}::timestamptz
+                    THEN ${options?.expectedProgressMarker ?? null}::text::timestamptz
                   WHEN ${options?.resumeAfterSetup ? false : true} THEN now()
                   ELSE setup_progress_updated_at
                 END,
@@ -833,9 +831,9 @@ export const tournamentRosterRepository = {
               setup_progress_indeterminate = false,
               setup_progress_updated_at = CASE
                 WHEN ${options?.resumeAfterSetup ? Boolean(options.resumeMarker) : false}
-                  THEN ${options?.resumeMarker ?? null}::timestamptz
+                  THEN ${options?.resumeMarker ?? null}::text::timestamptz
                 WHEN ${options?.expectedProgressMarker !== undefined}
-                  THEN ${options?.expectedProgressMarker ?? null}::timestamptz
+                  THEN ${options?.expectedProgressMarker ?? null}::text::timestamptz
                 ELSE now()
               END,
               standings_ready_at = NULL,
