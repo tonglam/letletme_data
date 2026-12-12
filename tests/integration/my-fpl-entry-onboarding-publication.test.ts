@@ -12,6 +12,7 @@ import { entryEventPicksRepository } from '../../src/repositories/entry-event-pi
 assertIntegrationEnv();
 
 import { afterAll, beforeAll, describe, expect, test, spyOn } from 'bun:test';
+import postgres from 'postgres';
 
 import { redisSingleton } from '../../src/cache/singleton';
 import type { EventLive } from '../../src/domain/event-lives';
@@ -19,6 +20,11 @@ import type { FplSeasonRef } from '../../src/domain/fpl-season';
 import {
   entryLiveInputFromFplPicks,
   entryLiveV2Key,
+  clearEntryCheckpointDesiredV2,
+  markEntryPublicationCheckpointedV2,
+  readEntryCheckpointDesiredV2,
+  setEntryCheckpointDesiredV2,
+  touchEntryLiveInputV2,
   isEntryPublicationActiveAndCheckpointedV2,
   publishEntryLiveInputV2,
   publishLivePublicationV2,
@@ -825,6 +831,8 @@ test('historical result with no durable input or Redis pointer gains one idempot
   );
   const restored = await readEntryLiveInputV2(scope);
   expect(restored?.publication.state).toBe('FINAL');
+  expect(restored?.publication.sourceCheckedAt).toBe(head?.sourceCheckedAtExact);
+  expect(restored?.input).toEqual(active!.input);
   expect(restored?.input.finalResult?.score).toEqual({ eventPoints: 67, totalPoints: 67 });
   expect(restored?.publication.checkpointedAt).not.toBeNull();
   // A recovery attempt can stop after Redis promotion but before its durable
@@ -989,34 +997,34 @@ test('cache-only historical FINAL recovery skips the provider for a complete dur
   ).toBe(0);
 });
 
+const observationPicks = {
+  active_chip: null,
+  automatic_subs: [],
+  picks: EVENT_PICKS,
+  entry_history: {
+    event: EVENT_ID,
+    points: 67,
+    total_points: 67,
+    rank: 1,
+    overall_rank: 1000,
+    bank: 10,
+    value: 1000,
+    event_transfers: 0,
+    event_transfers_cost: 0,
+    points_on_bench: 0,
+  },
+};
+
 test('durable entry pick heads retain PostgreSQL microsecond source watermarks', async () => {
   await cleanup();
   await seedBase();
   await seedEntry(ENTRY_IDS[0], false);
   const exactSourceCheckedAt = '2026-09-12T08:00:00.123456Z';
-  const picks = {
-    active_chip: null,
-    automatic_subs: [],
-    picks: EVENT_PICKS,
-    entry_history: {
-      event: EVENT_ID,
-      points: 67,
-      total_points: 67,
-      rank: 1,
-      overall_rank: 1000,
-      bank: 10,
-      value: 1000,
-      event_transfers: 0,
-      event_transfers_cost: 0,
-      points_on_bench: 0,
-    },
-  };
-
   await entryEventPicksRepository.upsertFromPicks(
     SEASON,
     ENTRY_IDS[0],
     EVENT_ID,
-    picks,
+    observationPicks,
     exactSourceCheckedAt,
   );
   const head = await entryEventPicksRepository.findHead(SEASON, ENTRY_IDS[0], EVENT_ID);
@@ -1024,6 +1032,220 @@ test('durable entry pick heads retain PostgreSQL microsecond source watermarks',
   expect(head?.checkpointedAt.getTime()).toBeGreaterThanOrEqual(
     new Date(exactSourceCheckedAt).getTime(),
   );
+});
+
+const observationScope = { season: SEASON.seasonCode, eventId: EVENT_ID, entryId: ENTRY_IDS[0] };
+const observationTime = (fraction: string) => `2026-09-12T08:00:00.${fraction}Z`;
+const changedPicks = {
+  ...observationPicks,
+  picks: EVENT_PICKS.map((pick, index) =>
+    index > 1
+      ? pick
+      : {
+          ...pick,
+          is_captain: index === 1,
+          is_vice_captain: index === 0,
+          multiplier: index === 1 ? 2 : 1,
+        },
+  ),
+};
+const persistObservation = (fraction: string, changed = false) =>
+  entryServices.persistEntryEventPicksResponse(
+    SEASON,
+    ENTRY_IDS[0],
+    EVENT_ID,
+    changed ? changedPicks : observationPicks,
+    observationTime(fraction),
+  );
+const observationHead = () => entryEventPicksRepository.findHead(SEASON, ENTRY_IDS[0], EVENT_ID);
+const checkpointObservation = () => checkpointEntryLiveInputV2(SEASON, EVENT_ID, ENTRY_IDS[0]);
+
+async function seedCheckpoint() {
+  await seedBase();
+  await seedEntry(ENTRY_IDS[0], false);
+  await persistObservation('123200');
+  expect(await checkpointObservation()).toBe('checkpointed');
+  const before = await observationHead();
+  expect(before?.sourceCheckedAtExact).toBe(observationTime('123200'));
+  return before!;
+}
+
+for (const [fraction, changed, accepted] of [
+  ['121900', true, false],
+  ['121900', false, false],
+  ['123100', true, false],
+  ['123200', true, false],
+  ['123200', false, true],
+  ['123800', true, true],
+  ['123800', false, true],
+  ['124200', true, true],
+] as const) {
+  test(`cold picks at .${fraction} with changed=${changed} respect durable source order`, async () => {
+    const before = await seedCheckpoint();
+    const redis = await redisSingleton.getClient();
+    const sql = await getDbClient();
+    const pickVersions =
+      () => sql`SELECT position,xmin::text AS version FROM competition.entry_event_picks
+      WHERE season_id=${SEASON.seasonId} AND event_id=${EVENT_ID} AND entry_id=${ENTRY_IDS[0]} ORDER BY position`;
+    const rows = await pickVersions();
+    expect(rows).toHaveLength(15);
+    await redis.unlink(
+      entryLiveV2Key(observationScope, 'active'),
+      entryLiveV2Key(observationScope, 'previous'),
+      entryLiveV2Key(observationScope, 'sequence'),
+    );
+    expect((await persistObservation(fraction, changed)).changed).toBe(accepted);
+    const active = await readEntryLiveInputV2(observationScope);
+    if (!accepted) {
+      expect(active).toBeNull();
+      expect(await observationHead()).toEqual(before);
+    } else {
+      expect(active?.publication.generation).toBeGreaterThan(before.generation);
+      for (let i = 0; i < 3; i++) expect(await checkpointObservation()).toBe('checkpointed');
+      expect(await observationHead()).toMatchObject({
+        publicationId: active!.publication.publicationId,
+        generation: active!.publication.generation,
+        sourceCheckedAtExact: observationTime(fraction),
+        picksBaseRevision: active!.input.picksBase.revision,
+        rowCount: 15,
+        inputPayload: active!.input,
+        contentSha256: entryServices.entryLivePicksBaseCheckpointHash(active!.input),
+      });
+    }
+    if (!changed || !accepted) expect(await pickVersions()).toEqual(rows);
+    expect(await readEntryCheckpointDesiredV2(observationScope)).toBeNull();
+  });
+}
+
+test('previous-only and headless picks retain the newest durable row timestamp', async () => {
+  await seedCheckpoint();
+  const redis = await redisSingleton.getClient();
+  const activeKey = entryLiveV2Key(observationScope, 'active');
+  await redis.rename(activeKey, entryLiveV2Key(observationScope, 'previous'));
+  expect((await persistObservation('123100', true)).changed).toBe(false);
+  expect((await readEntryLiveInputV2(observationScope))?.servedFrom).toBe('REDIS_PREVIOUS');
+  const sql = await getDbClient();
+  await sql`DELETE FROM competition.entry_event_pick_heads WHERE season_id=${SEASON.seasonId}
+    AND event_id=${EVENT_ID} AND entry_id=${ENTRY_IDS[0]}`;
+  expect((await persistObservation('123100')).changed).toBe(false);
+  expect((await persistObservation('123200', true)).changed).toBe(false);
+  expect(await redis.get(activeKey)).toBeNull();
+  expect((await persistObservation('123200')).changed).toBe(true);
+  expect(await checkpointObservation()).toBe('checkpointed');
+  expect((await observationHead())?.sourceCheckedAtExact).toBe(observationTime('123200'));
+});
+
+test('an interrupted publish with only its pending pointer left can be superseded safely', async () => {
+  const redis = await redisSingleton.getClient();
+  await seedCheckpoint();
+  const dropPointers = () =>
+    redis.unlink(
+      entryLiveV2Key(observationScope, 'active'),
+      entryLiveV2Key(observationScope, 'previous'),
+      entryLiveV2Key(observationScope, 'sequence'),
+    );
+  await dropPointers();
+  expect((await persistObservation('123800', true)).changed).toBe(true);
+  const desired = (await readEntryCheckpointDesiredV2(observationScope))!;
+  await dropPointers();
+  expect((await persistObservation('123500')).changed).toBe(false);
+  expect(await readEntryCheckpointDesiredV2(observationScope)).toEqual(desired);
+  expect((await persistObservation('123900', true)).changed).toBe(true);
+  expect(await checkpointObservation()).toBe('checkpointed');
+  expect((await observationHead())?.generation).toBeGreaterThan(desired.generation);
+  expect(await readEntryCheckpointDesiredV2(observationScope)).toBeNull();
+});
+
+test('a late checkpoint cannot clear or mark a newer observation of the same publication', async () => {
+  await seedCheckpoint();
+  const current = (await readEntryLiveInputV2(observationScope))!;
+  const desired = await setEntryCheckpointDesiredV2(current.publication);
+  await persistObservation('123800');
+  const latest = await readEntryCheckpointDesiredV2(observationScope);
+  expect(latest?.sourceCheckedAt).toBe(observationTime('123800'));
+  expect(await setEntryCheckpointDesiredV2(current.publication)).toEqual(latest!);
+  expect(await markEntryPublicationCheckpointedV2(current.publication, new Date())).toBeNull();
+  expect(await clearEntryCheckpointDesiredV2(desired)).toBe(false);
+  expect(await isEntryPublicationActiveAndCheckpointedV2(current.publication)).toBe(false);
+  expect(await checkpointObservation()).toBe('checkpointed');
+  expect((await observationHead())?.sourceCheckedAtExact).toBe(observationTime('123800'));
+  expect(await readEntryCheckpointDesiredV2(observationScope)).toBeNull();
+  // Publication succeeded but the process exited before scheduling its checkpoint.
+  await touchEntryLiveInputV2(current.publication, observationTime('123900'));
+  expect(await checkpointObservation()).toBe('checkpointed');
+  expect((await observationHead())?.sourceCheckedAtExact).toBe(observationTime('123900'));
+});
+
+test('a superseded checkpoint waiting on the entry lock cannot commit or erase its successor', async () => {
+  const before = await seedCheckpoint();
+  await persistObservation('123400');
+  const first = (await readEntryLiveInputV2(observationScope))!;
+  const db = postgres(process.env.DATABASE_URL!, { max: 1 });
+  let pending: ReturnType<typeof checkpointObservation> | undefined;
+  try {
+    await db.begin(async (tx) => {
+      await tx`SELECT entry_id FROM competition.entries
+        WHERE season_id=${SEASON.seasonId} AND entry_id=${ENTRY_IDS[0]} FOR UPDATE`;
+      pending = checkpointObservation();
+      let blocked = false;
+      for (let i = 0; i < 100; i++) {
+        const [row] = await tx`SELECT EXISTS (
+          SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid()=ANY(pg_blocking_pids(pid))
+        ) AS blocked`;
+        if (row!.blocked) {
+          blocked = true;
+          break;
+        }
+        await Bun.sleep(10);
+      }
+      expect(blocked).toBe(true);
+      const next = await publishEntryLiveInputV2({
+        ...observationScope,
+        input: first.input,
+        generationFloor: first.publication.generation,
+        sourceCheckedAt: observationTime('123800'),
+        preserveSourceCheckedAtPrecision: true,
+      });
+      expect(next.published).toBe(true);
+      await setEntryCheckpointDesiredV2(next.publication);
+    });
+    expect(await pending).toBe('missing');
+    expect(await observationHead()).toEqual(before);
+    expect(await markEntryPublicationCheckpointedV2(first.publication, new Date())).toBeNull();
+    expect((await readEntryCheckpointDesiredV2(observationScope))?.sourceCheckedAt).toBe(
+      observationTime('123800'),
+    );
+    expect(await checkpointObservation()).toBe('checkpointed');
+    expect((await observationHead())?.sourceCheckedAtExact).toBe(observationTime('123800'));
+    expect(await readEntryCheckpointDesiredV2(observationScope)).toBeNull();
+  } finally {
+    await db.end();
+    await pending;
+  }
+});
+
+test('a delayed same-content checkpoint cannot supersede a newer head even when its rows are older', async () => {
+  await seedCheckpoint();
+  await persistObservation('123800');
+  expect(await checkpointObservation()).toBe('checkpointed');
+  const head = await observationHead();
+  const redis = await redisSingleton.getClient();
+  const current = (await readEntryLiveInputV2(observationScope))!;
+  await redis.unlink(entryLiveV2Key(observationScope, 'active'));
+  const stale = await publishEntryLiveInputV2({
+    ...observationScope,
+    input: current.input,
+    sourceCheckedAt: observationTime('123500'),
+    generationFloor: current.publication.generation,
+    preserveSourceCheckedAtPrecision: true,
+  });
+  expect(stale.published).toBe(true);
+  expect(await checkpointObservation()).toBe('missing');
+  expect(await observationHead()).toEqual(head);
+  expect((await readEntryLiveInputV2(observationScope))?.publication.checkpointedAt).toBeNull();
+  await persistObservation('123900');
+  expect(await checkpointObservation()).toBe('checkpointed');
+  expect((await observationHead())?.sourceCheckedAtExact).toBe(observationTime('123900'));
 });
 
 test('historical manager input uses a verified FINAL global checkpoint when Redis serves a previous provisional observation', async () => {
