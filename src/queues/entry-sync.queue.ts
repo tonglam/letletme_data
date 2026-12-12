@@ -1,4 +1,4 @@
-import { Queue } from 'bullmq';
+import { Job, type JobsOptions, Queue } from 'bullmq';
 
 import { getQueueConnection } from '../utils/queue';
 import { entrySyncQueueName } from './names';
@@ -68,6 +68,36 @@ export const entrySyncQueue = new Queue<EntrySyncJobData>(entrySyncQueueName, {
     removeOnFail: BULL_FAILED_RETENTION,
   },
 });
+
+// Manual jobs can finish and be removed before a subsequent getJob. The
+// deterministic ID lets us read the winning payload in the same Redis EXEC
+// as BullMQ's add script, including when another caller already owns that ID.
+export async function addManualEntrySyncJob(
+  queue: Queue<EntrySyncJobData>,
+  name: EntrySyncJobName,
+  data: EntrySyncJobData,
+  opts: JobsOptions & { jobId: string },
+): Promise<Job<EntrySyncJobData>> {
+  const proposed = new Job<EntrySyncJobData>(
+    queue,
+    name,
+    data,
+    { ...queue.defaultJobOptions, ...opts },
+    opts.jobId,
+  );
+  const transaction = (await queue.client).multi();
+  await proposed.addJob(transaction);
+  transaction.hgetall(queue.toKey(opts.jobId));
+  const [added, read] = (await transaction.exec()) ?? [];
+  if (added?.[0]) throw added[0];
+  if (read?.[0]) throw read[0];
+  if (added?.[1] !== opts.jobId || !read?.[1]?.data) {
+    throw new Error('Manual entry sync admission did not return the accepted job');
+  }
+  const accepted = Job.fromJSON<EntrySyncJobData>(queue, read[1], opts.jobId);
+  queue.emit('waiting', accepted);
+  return accepted;
+}
 
 export { livePicksQueue } from './live-picks.queue';
 
