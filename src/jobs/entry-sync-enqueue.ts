@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import type { Job } from 'bullmq';
 
 import {
+  addManualEntrySyncJob,
   entrySyncQueue,
   type EntrySyncJobData,
   type EntrySyncLane,
@@ -16,6 +17,7 @@ import { livePicksQueue } from '../queues/live-picks.queue';
 import type { FplSeasonRef } from '../domain/fpl-season';
 import { getCurrentEvent } from '../services/events.service';
 import { logError, logInfo } from '../utils/logger';
+import { contentHash } from '../utils/content-hash';
 import { stableHash } from '../utils/stable-hash';
 import { trackQueueRunJob } from '../services/queue-run-tracker';
 import { isQueueDrainOnly, QueueDrainOnlyError } from '../services/queue-governance.service';
@@ -150,6 +152,7 @@ function matchesExplicitDeduplicationScope(
     eventId: number | undefined;
     queueKey: string;
     deduplicationId: string;
+    listScope?: { entryIds: number[]; freshAfter?: string; requestWatermark?: string };
   },
 ): boolean {
   if (
@@ -160,10 +163,33 @@ function matchesExplicitDeduplicationScope(
   ) {
     return false;
   }
-  if (job.data.deduplicationId === input.deduplicationId) return true;
   // Jobs created before the single-flight migration do not carry the durable
   // identity in their payload. Their event-scoped queue key is the safe bridge.
-  return job.data.deduplicationId === undefined && job.data.queueKey === input.queueKey;
+  if (
+    job.data.deduplicationId !== input.deduplicationId &&
+    !(job.data.deduplicationId === undefined && job.data.queueKey === input.queueKey)
+  ) {
+    return false;
+  }
+  const scope = input.listScope;
+  if (!scope) return true;
+  // A worker records its own watermark at first execution. Only a caller-supplied
+  // watermark constrains a later enqueue. Never let an older fence absorb it.
+  if (
+    !job.data.entryIds ||
+    (job.data.retryCount ?? 0) > 0 ||
+    job.data.executionIntent === 'retry' ||
+    job.data.obligationId !== undefined ||
+    job.data.obligationGeneration !== undefined ||
+    (job.data.afterEntryId ?? 0) > 0 ||
+    job.data.resumeAfterEntryId !== undefined ||
+    job.data.freshAfter !== scope.freshAfter ||
+    (scope.requestWatermark !== undefined && job.data.requestWatermark !== scope.requestWatermark)
+  ) {
+    return false;
+  }
+  const stored = new Set(job.data.entryIds);
+  return stored.size === scope.entryIds.length && scope.entryIds.every((id) => stored.has(id));
 }
 
 async function findReusableExplicitDeduplicationJob(
@@ -292,6 +318,36 @@ async function enqueueEntrySyncJobWithOutcome(
         'Entry sync deduplication requires a non-empty id; cadence is optional for active-only single-flight',
       );
     }
+    // A retained terminal ID must not intercept a later accepted execution.
+    // Keep caller-owned IDs, scheduler generations and retry chains unchanged.
+    const listScope =
+      explicitDeduplicationId &&
+      explicitDeduplicationCadenceMs &&
+      options.entryIds?.length &&
+      (options.retryCount ?? 0) === 0 &&
+      options.executionIntent !== 'retry' &&
+      options.jobId === undefined &&
+      options.obligationId === undefined &&
+      options.obligationGeneration === undefined &&
+      afterEntryId === 0 &&
+      options.resumeAfterEntryId === undefined
+        ? {
+            entryIds: [...new Set(options.entryIds)].sort((a, b) => a - b),
+            freshAfter: options.freshAfter,
+            requestWatermark: options.requestWatermark,
+          }
+        : undefined;
+    const redisDeduplicationId = listScope
+      ? contentHash({
+          jobName,
+          seasonId: season.seasonId,
+          source,
+          eventId: options.eventId,
+          lane,
+          explicitDeduplicationId,
+          ...listScope,
+        })
+      : explicitDeduplicationId;
     if (explicitDeduplicationId && explicitDeduplicationCadenceMs) {
       const reusable = await findReusableExplicitDeduplicationJob({
         jobName,
@@ -300,6 +356,7 @@ async function enqueueEntrySyncJobWithOutcome(
         eventId: options.eventId,
         queueKey: tableScanQueueKey,
         deduplicationId: explicitDeduplicationId,
+        listScope,
         cadenceMs: explicitDeduplicationCadenceMs,
         queue,
       });
@@ -312,7 +369,7 @@ async function enqueueEntrySyncJobWithOutcome(
           runId: reusable.job.data.runId,
           reason: reusable.reason,
         });
-        await trackQueueRunJob(reusable.job.data.runId ?? runId, queue.name, reusable.job.id);
+        await trackQueueRunJob(reusable.job.data.runId, queue.name, reusable.job.id);
         return { job: reusable.job, dedupReused: true };
       }
     }
@@ -358,18 +415,22 @@ async function enqueueEntrySyncJobWithOutcome(
       options.eventId !== undefined
         ? `${afterEntryId}-event-${options.eventId}`
         : `${afterEntryId}`;
-    const entryListContentKey = hashEntryListContentKey(options.entryIds ?? [], options.eventId);
-    // Explicit API entry lists use BullMQ's lifecycle deduplication key while
+    const entryListContentKey = hashEntryListContentKey(
+      listScope?.entryIds ?? options.entryIds ?? [],
+      options.eventId,
+    );
+    // API and cadenced entry lists use BullMQ's lifecycle deduplication key while
     // keeping a unique job record for every terminal re-trigger. Internal
     // retries and coordinator-owned jobs retain their run-scoped IDs.
-    const defaultJobId = lifecycleDedupeEntryList
-      ? `${jobName}-${season.seasonCode}-entry-list-${entryListContentKey}-run-${randomUUID()}`
-      : isEntryList
-        ? `${jobName}-${season.seasonCode}-entry-list-${hashEntryListKey(options.entryIds ?? [], options.eventId, options.retryCount, runId)}`
-        : `${jobName}-${season.seasonCode}-${tableScanQueueKey}-chunk-${chunkKey}`;
+    const defaultJobId =
+      lifecycleDedupeEntryList || listScope
+        ? `${jobName}-${season.seasonCode}-entry-list-${entryListContentKey}-run-${randomUUID()}`
+        : isEntryList
+          ? `${jobName}-${season.seasonCode}-entry-list-${hashEntryListKey(options.entryIds ?? [], options.eventId, options.retryCount, runId)}`
+          : `${jobName}-${season.seasonCode}-${tableScanQueueKey}-chunk-${chunkKey}`;
     const jobId = options.jobId ?? defaultJobId;
     // Deterministic IDs must not block re-triggers after settle.
-    const addedJob = await queue.add(jobName, jobData, {
+    const jobOptions = {
       attempts: 3,
       backoff: {
         type: 'exponential',
@@ -377,10 +438,10 @@ async function enqueueEntrySyncJobWithOutcome(
       },
       jobId,
       delay: options.delayMs,
-      ...(explicitDeduplicationId
+      ...(redisDeduplicationId
         ? {
             deduplication: {
-              id: explicitDeduplicationId,
+              id: redisDeduplicationId,
             },
           }
         : lifecycleDedupeEntryList
@@ -391,12 +452,17 @@ async function enqueueEntrySyncJobWithOutcome(
             }
           : {}),
       ...(removeOnSettle ? { removeOnComplete: true, removeOnFail: true } : {}),
-    });
-
-    // BullMQ may return a Job carrying the newly submitted data when an add is
-    // deduplicated, even though its ID points at an older persisted job. Any
-    // caller deriving claims from deduplication must see the Redis payload.
+    };
     const usesRedisDeduplication = Boolean(explicitDeduplicationId) || lifecycleDedupeEntryList;
+    const manualRoot =
+      !usesRedisDeduplication &&
+      (isManualScanRoot ||
+        (source === 'manual' && isEntryList && options.jobId === undefined && !options.retryCount));
+    const addedJob = manualRoot
+      ? await addManualEntrySyncJob(queue, jobName, jobData, jobOptions)
+      : await queue.add(jobName, jobData, jobOptions);
+    // Lifecycle deduplication can return a different retained ID with the
+    // proposed payload. Load the actual job before deriving ownership.
     const job = usesRedisDeduplication
       ? addedJob.id
         ? await queue.getJob(addedJob.id)
@@ -413,16 +479,16 @@ async function enqueueEntrySyncJobWithOutcome(
       queue: queue.name,
       afterEntryId,
       chunkSize,
-      runId: job.data.runId ?? runId,
+      runId: job.data.runId,
     });
-    await trackQueueRunJob(job.data.runId ?? runId, queue.name, job.id);
+    await trackQueueRunJob(job.data.runId, queue.name, job.id);
     return {
       job,
-      // Coordinator-owned live-picks jobs use a fresh job id together with a
-      // stable Redis deduplication id. BullMQ returns the retained job id when
-      // the add is deduplicated, which lets callers report reuse separately
-      // from a newly accepted enqueue.
-      dedupReused: usesRedisDeduplication && addedJob.id !== jobId,
+      // A duplicate deterministic ID can match the proposed ID even when
+      // another run won admission.
+      dedupReused:
+        (usesRedisDeduplication || manualRoot) &&
+        (addedJob.id !== jobId || job.data.runId !== runId),
     };
   } catch (error) {
     logError('Failed to enqueue entry sync job', error, { jobName, source });

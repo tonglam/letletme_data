@@ -32,6 +32,8 @@ export type EventLiveManagerPickRow = {
 };
 
 export type EntryLiveInputPickRow = {
+  /** Set only when checking for orphan rows at a specific source boundary. */
+  sourceAfterFence?: boolean;
   entryId: number;
   position: number;
   elementId: number;
@@ -123,6 +125,12 @@ async function upsertEntryEventPickHead(
   sourceCheckedAtExact: string | undefined,
   publication: EntryEventPicksPublicationMetadata | undefined,
   contentUpdatedAt: Date,
+  existingHead:
+    | Pick<
+        EntryEventPickHeadMetadata,
+        'publicationId' | 'generation' | 'picksBaseRevision' | 'contentSha256' | 'inputPayload'
+      >
+    | undefined,
 ): Promise<void> {
   const contentSha256 = pickContentHash(picks);
   const checkpointedAt = publication?.checkpointedAt
@@ -134,33 +142,11 @@ async function upsertEntryEventPickHead(
     throw new Error('A valid picks checkpoint timestamp is required');
   }
   const sourceCheckedAt = sourceCheckedAtExact
-    ? sql`${sourceCheckedAtExact}::timestamptz`
+    ? sql`${sourceCheckedAtExact}::text::timestamptz`
     : syncedAt;
   const checkpointedAtValue = sourceCheckedAtExact
     ? sql`GREATEST(${checkpointedAt.toISOString()}::timestamptz, ${sourceCheckedAt})`
     : checkpointedAt;
-  const [existingHead] = await db
-    .select({
-      publicationId: entryEventPickHeadsInCompetition.publicationId,
-      generation: entryEventPickHeadsInCompetition.generation,
-      picksBaseRevision: entryEventPickHeadsInCompetition.picksBaseRevision,
-      contentSha256: entryEventPickHeadsInCompetition.contentSha256,
-      inputPayload: entryEventPickHeadsInCompetition.inputPayload,
-      rowCount: entryEventPickHeadsInCompetition.rowCount,
-      sourceCheckedAt: entryEventPickHeadsInCompetition.sourceCheckedAt,
-      contentUpdatedAt: entryEventPickHeadsInCompetition.contentUpdatedAt,
-      checkpointedAt: entryEventPickHeadsInCompetition.checkpointedAt,
-      state: entryEventPickHeadsInCompetition.state,
-    })
-    .from(entryEventPickHeadsInCompetition)
-    .where(
-      and(
-        eq(entryEventPickHeadsInCompetition.seasonId, season.seasonId),
-        eq(entryEventPickHeadsInCompetition.entryId, entryId),
-        eq(entryEventPickHeadsInCompetition.eventId, eventId),
-      ),
-    )
-    .limit(1);
   if (
     existingHead &&
     publication?.generation !== undefined &&
@@ -282,9 +268,8 @@ export const createEntryEventPicksRepository = (dbInstance?: DbOrTransaction) =>
     options?: EntryEventPicksUpsertOptions,
   ): Promise<boolean> => {
     const syncedAtDate = syncedAt;
-    const syncedAtValue = sourceCheckedAtExact
-      ? sql`${sourceCheckedAtExact}::timestamptz`
-      : syncedAtDate;
+    const sourceFence = sql`${sourceCheckedAtExact ?? syncedAtDate.toISOString()}::text::timestamptz`;
+    const syncedAtValue = sourceCheckedAtExact ? sourceFence : syncedAtDate;
     // Every write caller holds the season/entry advisory and parent-row fence
     // from withEntrySeasonSyncTransaction. Child-row FOR UPDATE locks would
     // add one WAL record per pick/head row without improving serialization.
@@ -300,7 +285,8 @@ export const createEntryEventPicksRepository = (dbInstance?: DbOrTransaction) =>
         activeChip: entryEventPicksInCompetition.activeChip,
         transfersCost: entryEventPicksInCompetition.transfersCost,
         sourceCreatedAt: entryEventPicksInCompetition.sourceCreatedAt,
-        sourceUpdatedAt: entryEventPicksInCompetition.sourceUpdatedAt,
+        newer: sql<boolean>`${entryEventPicksInCompetition.sourceUpdatedAt} > ${sourceFence}`,
+        equal: sql<boolean>`${entryEventPicksInCompetition.sourceUpdatedAt} = ${sourceFence}`,
       })
       .from(entryEventPicksInCompetition)
       .where(
@@ -313,6 +299,12 @@ export const createEntryEventPicksRepository = (dbInstance?: DbOrTransaction) =>
 
     const [existingHead] = await db
       .select({
+        publicationId: entryEventPickHeadsInCompetition.publicationId,
+        generation: entryEventPickHeadsInCompetition.generation,
+        picksBaseRevision: entryEventPickHeadsInCompetition.picksBaseRevision,
+        contentSha256: entryEventPickHeadsInCompetition.contentSha256,
+        newer: sql<boolean>`${entryEventPickHeadsInCompetition.sourceCheckedAt} > ${sourceFence}`,
+        equal: sql<boolean>`${entryEventPickHeadsInCompetition.sourceCheckedAt} = ${sourceFence}`,
         rowCount: entryEventPickHeadsInCompetition.rowCount,
         state: entryEventPickHeadsInCompetition.state,
         inputPayload: entryEventPickHeadsInCompetition.inputPayload,
@@ -351,6 +343,28 @@ export const createEntryEventPicksRepository = (dbInstance?: DbOrTransaction) =>
       existingChip === candidateContent.chip &&
       existingTransfers === candidateContent.transferCount &&
       existingTransferCost === candidateContent.transferCost;
+
+    // Compare at PostgreSQL precision under the existing season/entry lock.
+    // Heartbeats advance the head independently of the fifteen content rows.
+    if (existingHead?.newer || existing.some((row) => row.newer)) return false;
+    if (!sameContent && (existingHead?.equal || existing.some((row) => row.equal))) return false;
+    if (existingHead?.equal && existingHead.contentSha256 !== pickContentHash(picks)) return false;
+    const storedInput = existingHead?.inputPayload;
+    const candidateInput = publication?.inputPayload;
+    const finalCandidate =
+      candidateInput &&
+      typeof candidateInput === 'object' &&
+      'finalResult' in candidateInput &&
+      candidateInput.finalResult != null;
+    if (!finalCandidate && storedInput && typeof storedInput === 'object') {
+      if ('finalResult' in storedInput && storedInput.finalResult != null) return false;
+      if (
+        existingHead?.equal &&
+        candidateInput &&
+        contentHash(storedInput) !== contentHash(candidateInput)
+      )
+        return false;
+    }
 
     const storedRowsAreComplete =
       existing.length === 15 &&
@@ -407,16 +421,8 @@ export const createEntryEventPicksRepository = (dbInstance?: DbOrTransaction) =>
         sourceCheckedAtExact,
         publication,
         requestedContentUpdatedAt,
+        existingHead,
       );
-      return false;
-    }
-
-    const newestStoredAt = existing.reduce<Date | null>(
-      (latest, row) =>
-        latest === null || row.sourceUpdatedAt > latest ? row.sourceUpdatedAt : latest,
-      null,
-    );
-    if (newestStoredAt !== null && newestStoredAt >= syncedAt) {
       return false;
     }
 
@@ -533,6 +539,7 @@ export const createEntryEventPicksRepository = (dbInstance?: DbOrTransaction) =>
       sourceCheckedAtExact,
       publication,
       contentUpdatedAt,
+      existingHead,
     );
     return true;
   };
@@ -614,6 +621,7 @@ export const createEntryEventPicksRepository = (dbInstance?: DbOrTransaction) =>
       season: FplSeasonRef,
       eventId: number,
       entryIds: readonly number[],
+      atOrAfter?: string,
     ): Promise<EntryLiveInputPickRow[]> => {
       if (entryIds.length === 0) return [];
       try {
@@ -624,6 +632,11 @@ export const createEntryEventPicksRepository = (dbInstance?: DbOrTransaction) =>
             ...(await db
               .select({
                 entryId: entryEventPicksInCompetition.entryId,
+                ...(atOrAfter
+                  ? {
+                      sourceAfterFence: sql<boolean>`${entryEventPicksInCompetition.sourceUpdatedAt} > ${atOrAfter}::text::timestamptz`,
+                    }
+                  : {}),
                 position: entryEventPicksInCompetition.position,
                 elementId: entryEventPicksInCompetition.elementId,
                 multiplier: entryEventPicksInCompetition.multiplier,
@@ -639,6 +652,9 @@ export const createEntryEventPicksRepository = (dbInstance?: DbOrTransaction) =>
                   eq(entryEventPicksInCompetition.seasonId, season.seasonId),
                   eq(entryEventPicksInCompetition.eventId, eventId),
                   inArray(entryEventPicksInCompetition.entryId, chunk),
+                  atOrAfter
+                    ? sql`${entryEventPicksInCompetition.sourceUpdatedAt} >= ${atOrAfter}::text::timestamptz`
+                    : undefined,
                 ),
               )
               .orderBy(
