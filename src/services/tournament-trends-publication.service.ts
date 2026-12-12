@@ -260,19 +260,25 @@ export async function publishTournamentTrendScope(
         const publicationId = Number(inserted[0].publication_id);
         let rows = 0;
         if (picksReady) {
-          for (const row of trendRows) {
-            await tx`
+          const insertedRows = await tx`
           INSERT INTO reporting.tournament_selection_stat_rows (
             publication_id, element_id, selected_count, effective_selection_count,
             captain_count, vice_captain_count, transfer_in_count, transfer_out_count,
             player_name, player_position, team_short_name
-          ) VALUES (
-            ${publicationId}, ${row.element_id}, ${row.selected_count}, ${row.effective_selection_count},
-            ${row.captain_count}, ${row.vice_captain_count}, ${row.transfer_in_count}, ${row.transfer_out_count},
-            ${row.player_name}, ${row.player_position}, ${row.team_short_name}
+          )
+          SELECT ${publicationId}, element_id, selected_count, effective_selection_count,
+            captain_count, vice_captain_count, transfer_in_count, transfer_out_count,
+            player_name, player_position, team_short_name
+          FROM jsonb_to_recordset(${JSON.stringify(trendRows)}::text::jsonb) AS details (
+            element_id integer, selected_count integer, effective_selection_count integer,
+            captain_count integer, vice_captain_count integer,
+            transfer_in_count integer, transfer_out_count integer,
+            player_name text, player_position integer, team_short_name text
           )
         `;
-            rows += 1;
+          rows = insertedRows.count;
+          if (rows !== trendRows.length) {
+            throw new Error('Tournament Trends detail row count mismatch');
           }
           await tx`
         UPDATE reporting.tournament_selection_stat_publications
