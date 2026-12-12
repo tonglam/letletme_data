@@ -336,16 +336,14 @@ describe('tournament setup transaction recovery', () => {
     );
 
     expect(changed).toBe(false);
-    const [row] = await sqlClient<
-      Array<{ setup_status: string; setup_progress_updated_at: string | null }>
-    >`
-      SELECT setup_status, setup_progress_updated_at::text
+    const [row] = await sqlClient<Array<{ setup_status: string; marker_matches: boolean }>>`
+      SELECT setup_status, setup_progress_updated_at = ${newMarker}::text::timestamptz AS marker_matches
       FROM competition.tournaments
       WHERE season_id=${SEASON_ID} AND tournament_id=${SUCCESS_TOURNAMENT_ID}
     `;
     expect(row).toEqual({
       setup_status: 'pending',
-      setup_progress_updated_at: '2095-01-06 00:01:00+00',
+      marker_matches: true,
     });
   });
 
@@ -379,16 +377,16 @@ describe('tournament setup transaction recovery', () => {
 
     expect(changed).toBe(false);
     const [row] = await sqlClient<
-      Array<{ setup_status: string; setup_phase: string; setup_progress_updated_at: string | null }>
+      Array<{ setup_status: string; setup_phase: string; marker_matches: boolean }>
     >`
-      SELECT setup_status, setup_phase, setup_progress_updated_at::text
+      SELECT setup_status, setup_phase, setup_progress_updated_at = ${newMarker}::text::timestamptz AS marker_matches
       FROM competition.tournaments
       WHERE season_id=${SEASON_ID} AND tournament_id=${SUCCESS_TOURNAMENT_ID}
     `;
     expect(row).toEqual({
       setup_status: 'processing',
       setup_phase: 'building_structure',
-      setup_progress_updated_at: '2095-01-07 00:01:00+00',
+      marker_matches: true,
     });
   });
 

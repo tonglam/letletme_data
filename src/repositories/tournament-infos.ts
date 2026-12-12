@@ -542,9 +542,12 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
       };
     },
 
+    // PostgreSQL compares queue markers as instants, including microseconds.
+    // The UTC text also keeps marker-based job IDs stable across sessions.
     findSetupStatus: async (
       season: FplSeasonRef,
       tournamentId: number,
+      expectedProgressMarker?: string,
     ): Promise<TournamentSetupStatusRow | null> => {
       const db = await getDbInstance();
       const rows = await db
@@ -557,7 +560,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
           setupTotalUnits: tournamentsInCompetition.setupTotalUnits,
           setupProgressUpdatedAt: sql<
             string | null
-          >`${tournamentsInCompetition.setupProgressUpdatedAt}::text`,
+          >`(${tournamentsInCompetition.setupProgressUpdatedAt} AT TIME ZONE 'UTC')::text || '+00'`,
           standingsReadyAt: sql<string | null>`${tournamentsInCompetition.standingsReadyAt}::text`,
           setupWarningCount: tournamentsInCompetition.setupWarningCount,
           setupStartedAt: sql<string | null>`${tournamentsInCompetition.setupStartedAt}::text`,
@@ -572,7 +575,14 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
           insightsReadyAt: sql<string | null>`${tournamentsInCompetition.insightsReadyAt}::text`,
         })
         .from(tournamentsInCompetition)
-        .where(tournamentScope(season, tournamentId))
+        .where(
+          and(
+            tournamentScope(season, tournamentId),
+            expectedProgressMarker === undefined
+              ? undefined
+              : sql`${tournamentsInCompetition.setupProgressUpdatedAt} = ${expectedProgressMarker}::text::timestamptz`,
+          ),
+        )
         .limit(1);
       return rows[0] ?? null;
     },
@@ -594,7 +604,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
           setupCompletedUnits: 0,
           setupTotalUnits: 0,
           setupProgressUpdatedAt:
-            progressMarker !== undefined ? sql`${progressMarker}::timestamptz` : new Date(),
+            progressMarker !== undefined ? sql`${progressMarker}::text::timestamptz` : new Date(),
           setupWarningCount: 0,
           setupAttempt:
             safeAttempt === null
@@ -691,12 +701,12 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
             tournamentScope(season, tournamentId),
             expectedSetupProgressUpdatedAt === undefined
               ? undefined
-              : sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${expectedSetupProgressUpdatedAt}::timestamptz`,
+              : sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${expectedSetupProgressUpdatedAt}::text::timestamptz`,
           ),
         )
         .returning({
           id: tournamentsInCompetition.tournamentId,
-          marker: sql<string>`${tournamentsInCompetition.setupProgressUpdatedAt}::text`,
+          marker: sql<string>`(${tournamentsInCompetition.setupProgressUpdatedAt} AT TIME ZONE 'UTC')::text || '+00'`,
         });
       return rows[0]?.marker ?? null;
     },
@@ -721,7 +731,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
           setupTotalUnits: safeTotal,
           setupProgressIndeterminate: progressIndeterminate,
           setupProgressUpdatedAt:
-            progressMarker !== undefined ? sql`${progressMarker}::timestamptz` : new Date(),
+            progressMarker !== undefined ? sql`${progressMarker}::text::timestamptz` : new Date(),
           updatedAt: new Date(),
         })
         .where(tournamentScope(season, tournamentId));
@@ -738,7 +748,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
         .set({
           standingsReadyAt: sql`COALESCE(${tournamentsInCompetition.standingsReadyAt}, clock_timestamp())`,
           setupProgressUpdatedAt:
-            progressMarker !== undefined ? sql`${progressMarker}::timestamptz` : new Date(),
+            progressMarker !== undefined ? sql`${progressMarker}::text::timestamptz` : new Date(),
           updatedAt: new Date(),
         })
         .where(tournamentScope(season, tournamentId))
@@ -770,7 +780,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
           setupLastErrorAt: status === 'failed' ? new Date() : null,
           setupProgressIndeterminate: false,
           setupProgressUpdatedAt:
-            progressMarker !== undefined ? sql`${progressMarker}::timestamptz` : new Date(),
+            progressMarker !== undefined ? sql`${progressMarker}::text::timestamptz` : new Date(),
           setupFinishedAt: sql`GREATEST(clock_timestamp(), ${tournamentsInCompetition.setupStartedAt})`,
           updatedAt: new Date(),
         })
@@ -799,7 +809,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
           setupLastErrorAt: status === 'failed' ? new Date() : null,
           setupProgressIndeterminate: false,
           // Keep the owner marker unchanged while settling the enqueue error.
-          setupProgressUpdatedAt: sql`${expectedProgressMarker}::timestamptz`,
+          setupProgressUpdatedAt: sql`${expectedProgressMarker}::text::timestamptz`,
           setupFinishedAt: sql`GREATEST(clock_timestamp(), ${tournamentsInCompetition.setupStartedAt})`,
           updatedAt: new Date(),
         })
@@ -809,7 +819,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
             inArray(tournamentsInCompetition.setupStatus, ['pending', 'processing']),
             eq(tournamentsInCompetition.setupPhase, 'queued'),
             sql`${tournamentsInCompetition.setupFinishedAt} IS NULL`,
-            sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${expectedProgressMarker}::timestamptz`,
+            sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${expectedProgressMarker}::text::timestamptz`,
           ),
         )
         .returning({ tournamentId: tournamentsInCompetition.tournamentId });
@@ -840,7 +850,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
           setupProgressIndeterminate: false,
           setupProgressUpdatedAt:
             failure.progressMarker !== undefined
-              ? sql`${failure.progressMarker}::timestamptz`
+              ? sql`${failure.progressMarker}::text::timestamptz`
               : now,
           setupStartedAt: sql`COALESCE(
             ${tournamentsInCompetition.setupStartedAt},
@@ -859,7 +869,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
             tournamentScope(season, tournamentId),
             failure.progressMarker === undefined
               ? undefined
-              : sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${failure.progressMarker}::timestamptz`,
+              : sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${failure.progressMarker}::text::timestamptz`,
             inArray(tournamentsInCompetition.setupStatus, ['pending', 'processing']),
             sql`${tournamentsInCompetition.setupFinishedAt} IS NULL`,
             failure.execution
@@ -876,7 +886,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
                     ),
                     eq(tournamentsInCompetition.setupStatus, failure.expectedState.setupStatus),
                     sql`${tournamentsInCompetition.setupStartedAt} IS NOT DISTINCT FROM ${failure.expectedState.setupStartedAt}::timestamptz`,
-                    sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${failure.expectedState.setupProgressUpdatedAt}::timestamptz`,
+                    sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${failure.expectedState.setupProgressUpdatedAt}::text::timestamptz`,
                     failure.terminal
                       ? lte(tournamentsInCompetition.setupAttempt, attempt)
                       : lt(tournamentsInCompetition.setupAttempt, attempt),
@@ -897,10 +907,10 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
       const rows = await db
         .select({
           id: tournamentsInCompetition.tournamentId,
-          setupProgressUpdatedAt: sql<string | null>`COALESCE(
+          setupProgressUpdatedAt: sql<string | null>`(COALESCE(
             ${tournamentsInCompetition.setupProgressUpdatedAt},
             ${tournamentsInCompetition.setupStartedAt}
-          )::text`,
+          ) AT TIME ZONE 'UTC')::text || '+00'`,
           setupStartedAt: sql<string | null>`${tournamentsInCompetition.setupStartedAt}::text`,
           setupAttempt: tournamentsInCompetition.setupAttempt,
           setupCompletedUnits: tournamentsInCompetition.setupCompletedUnits,
@@ -1002,14 +1012,14 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
             sql`COALESCE(
               ${tournamentsInCompetition.setupProgressUpdatedAt},
               ${tournamentsInCompetition.setupStartedAt}
-            ) IS NOT DISTINCT FROM ${expectedProgressUpdatedAt}::timestamptz`,
+            ) IS NOT DISTINCT FROM ${expectedProgressUpdatedAt}::text::timestamptz`,
             sql`${tournamentsInCompetition.setupStartedAt} IS NOT DISTINCT FROM ${expectedSetupStartedAt}::timestamptz`,
             sql`${tournamentsInCompetition.setupAttempt} IS NOT DISTINCT FROM ${expectedSetupAttempt}`,
           ),
         )
         .returning({
           tournamentId: tournamentsInCompetition.tournamentId,
-          marker: sql<string>`${tournamentsInCompetition.setupProgressUpdatedAt}::text`,
+          marker: sql<string>`(${tournamentsInCompetition.setupProgressUpdatedAt} AT TIME ZONE 'UTC')::text || '+00'`,
         });
       return rows[0]?.marker ?? null;
     },
@@ -1054,7 +1064,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
             sql`COALESCE(
               ${tournamentsInCompetition.setupProgressUpdatedAt},
               ${tournamentsInCompetition.setupStartedAt}
-            ) IS NOT DISTINCT FROM ${expectedProgressUpdatedAt}::timestamptz`,
+            ) IS NOT DISTINCT FROM ${expectedProgressUpdatedAt}::text::timestamptz`,
             sql`${tournamentsInCompetition.setupStartedAt} IS NOT DISTINCT FROM ${expectedSetupStartedAt}::timestamptz`,
             sql`${tournamentsInCompetition.setupAttempt} IS NOT DISTINCT FROM ${expectedSetupAttempt}`,
           ),
@@ -1086,7 +1096,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
           setupProgressUpdatedAt:
             previousProgressUpdatedAt === null
               ? null
-              : sql`${previousProgressUpdatedAt}::timestamptz`,
+              : sql`${previousProgressUpdatedAt}::text::timestamptz`,
           setupLastErrorCode: 'STUCK_SETUP_QUEUE_ENQUEUE_FAILED',
           setupLastErrorAt: now,
           setupError: null,
@@ -1100,7 +1110,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
             tournamentScope(season, tournamentId),
             eq(tournamentsInCompetition.setupStatus, 'pending'),
             eq(tournamentsInCompetition.setupPhase, 'queued'),
-            sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${recoveryProgressUpdatedAt}::timestamptz`,
+            sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${recoveryProgressUpdatedAt}::text::timestamptz`,
           ),
         )
         .returning({ tournamentId: tournamentsInCompetition.tournamentId });
@@ -1143,7 +1153,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
           setupProgressUpdatedAt:
             previous.setupProgressUpdatedAt === null
               ? null
-              : sql`${previous.setupProgressUpdatedAt}::timestamptz`,
+              : sql`${previous.setupProgressUpdatedAt}::text::timestamptz`,
           setupStartedAt:
             previous.setupStartedAt === null ? null : sql`${previous.setupStartedAt}::timestamptz`,
           setupAttempt: previous.setupAttempt ?? 0,
@@ -1167,7 +1177,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
             tournamentScope(season, tournamentId),
             eq(tournamentsInCompetition.setupStatus, 'pending'),
             eq(tournamentsInCompetition.setupPhase, 'queued'),
-            sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${previous.setupProgressUpdatedAt}::timestamptz`,
+            sql`${tournamentsInCompetition.setupProgressUpdatedAt} IS NOT DISTINCT FROM ${previous.setupProgressUpdatedAt}::text::timestamptz`,
             sql`${tournamentsInCompetition.setupStartedAt} IS NULL`,
             sql`${tournamentsInCompetition.setupAttempt} IS NOT DISTINCT FROM ${previous.setupAttempt}`,
             sql`${tournamentsInCompetition.updatedAt} = ${recoveryUpdatedAt}::timestamptz`,
@@ -1252,7 +1262,7 @@ export const createTournamentInfoRepository = (dbInstance?: DbOrTransaction) => 
               previewPayloadFingerprint: tournamentsInCompetition.previewPayloadFingerprint,
               setupProgressUpdatedAt: sql<
                 string | null
-              >`${tournamentsInCompetition.setupProgressUpdatedAt}::text`,
+              >`(${tournamentsInCompetition.setupProgressUpdatedAt} AT TIME ZONE 'UTC')::text || '+00'`,
             });
           const inserted = insertedTournament[0];
           if (!inserted) {
