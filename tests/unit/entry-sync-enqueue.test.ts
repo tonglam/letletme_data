@@ -18,6 +18,8 @@ const getJobCalls: string[] = [];
 let currentEventId = 12;
 
 mock.module('../../src/queues/entry-sync.queue', () => ({
+  addManualEntrySyncJob: (queue: { add: (...args: unknown[]) => unknown }, ...args: unknown[]) =>
+    queue.add(...args),
   ENTRY_SYNC_DEFAULT_CHUNK_SIZE: 100,
   ENTRY_SYNC_DEFAULT_CONCURRENCY: 5,
   ENTRY_SYNC_DEFAULT_THROTTLE_MS: 150,

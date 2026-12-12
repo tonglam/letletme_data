@@ -61,6 +61,32 @@ describe('Entry Sync Worker Integration Tests', () => {
   });
 
   describe('Queue Operations', () => {
+    test('manual one-shots return the accepted payload without a post-admission Redis read', async () => {
+      const season = explicitSeasonRef('8182');
+      // A fast worker may remove the job as soon as admission commits.
+      const lateRead = spyOn(entrySyncQueue, 'getJob').mockResolvedValue(undefined);
+      try {
+        const { job, dedupReused } = await enqueueEntryPicksSyncJobWithOutcome(season, 'manual', {
+          eventId: 1,
+          entryIds: [909_104],
+          delayMs: 600_000,
+        });
+        try {
+          expect(dedupReused).toBe(false);
+          expect(job.opts.removeOnComplete).toBe(true);
+          expect(job.opts.removeOnFail).toBe(true);
+          expect(await listQueueRunJobs(job.data.runId!)).toEqual([
+            { queueName: entrySyncQueue.name, jobId: job.id! },
+          ]);
+        } finally {
+          await job.remove();
+          await clearQueueRunJobs(job.data.runId!);
+        }
+      } finally {
+        lateRead.mockRestore();
+      }
+    });
+
     test('tracks one persisted run for eight concurrent manual requests', async () => {
       const season = explicitSeasonRef('8182');
       const pending = await Promise.all(

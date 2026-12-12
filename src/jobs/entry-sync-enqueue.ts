@@ -2,6 +2,7 @@ import { randomUUID } from 'crypto';
 import type { Job } from 'bullmq';
 
 import {
+  addManualEntrySyncJob,
   entrySyncQueue,
   type EntrySyncJobData,
   type EntrySyncLane,
@@ -429,7 +430,7 @@ async function enqueueEntrySyncJobWithOutcome(
           : `${jobName}-${season.seasonCode}-${tableScanQueueKey}-chunk-${chunkKey}`;
     const jobId = options.jobId ?? defaultJobId;
     // Deterministic IDs must not block re-triggers after settle.
-    const addedJob = await queue.add(jobName, jobData, {
+    const jobOptions = {
       attempts: 3,
       backoff: {
         type: 'exponential',
@@ -451,19 +452,22 @@ async function enqueueEntrySyncJobWithOutcome(
             }
           : {}),
       ...(removeOnSettle ? { removeOnComplete: true, removeOnFail: true } : {}),
-    });
-
-    // BullMQ may return a Job carrying the newly submitted data when an add is
-    // deduplicated, even though its ID points at an older persisted job. Any
-    // caller deriving claims from deduplication must see the Redis payload.
+    };
     const usesRedisDeduplication = Boolean(explicitDeduplicationId) || lifecycleDedupeEntryList;
-    // Concurrent manual roots can collide on their deterministic job ID even
-    // without a BullMQ deduplication key. Track only the stored run in that case.
-    const readStoredJob =
-      usesRedisDeduplication ||
-      isManualScanRoot ||
-      (source === 'manual' && isEntryList && options.jobId === undefined && !options.retryCount);
-    const job = readStoredJob ? (addedJob.id ? await queue.getJob(addedJob.id) : null) : addedJob;
+    const manualRoot =
+      !usesRedisDeduplication &&
+      (isManualScanRoot ||
+        (source === 'manual' && isEntryList && options.jobId === undefined && !options.retryCount));
+    const addedJob = manualRoot
+      ? await addManualEntrySyncJob(queue, jobName, jobData, jobOptions)
+      : await queue.add(jobName, jobData, jobOptions);
+    // Lifecycle deduplication can return a different retained ID with the
+    // proposed payload. Load the actual job before deriving ownership.
+    const job = usesRedisDeduplication
+      ? addedJob.id
+        ? await queue.getJob(addedJob.id)
+        : null
+      : addedJob;
     if (!job) {
       throw new Error('Entry sync deduplicated job could not be loaded from Redis');
     }
@@ -482,7 +486,9 @@ async function enqueueEntrySyncJobWithOutcome(
       job,
       // A duplicate deterministic ID can match the proposed ID even when
       // another run won admission.
-      dedupReused: readStoredJob && (addedJob.id !== jobId || job.data.runId !== runId),
+      dedupReused:
+        (usesRedisDeduplication || manualRoot) &&
+        (addedJob.id !== jobId || job.data.runId !== runId),
     };
   } catch (error) {
     logError('Failed to enqueue entry sync job', error, { jobName, source });
