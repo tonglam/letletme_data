@@ -93,9 +93,12 @@ mock.module('../../src/services/queue-run-tracker', () => ({
 }));
 
 const { logger } = await import('../../src/utils/logger');
-const { enqueueEntryPicksSyncJob, retainEntrySyncChainOptions } = await import(
-  '../../src/jobs/entry-sync-enqueue'
-);
+const {
+  enqueueEntryInfoSyncJob,
+  enqueueEntryTransfersSyncJob,
+  enqueueEntryPicksSyncJob,
+  retainEntrySyncChainOptions,
+} = await import('../../src/jobs/entry-sync-enqueue');
 
 describe('entry-sync enqueue runId propagation', () => {
   beforeEach(() => {
@@ -350,6 +353,79 @@ describe('entry-sync enqueue runId propagation', () => {
     expect(addCalls[0].opts.jobId).toBe('entry-onboarding-attempt-entry-picks-10');
     expect(addCalls[0].opts.deduplication).toBeUndefined();
     expect(addCalls[1].opts.deduplication).toBeUndefined();
+  });
+
+  test('keeps a retained completion for 59s and accepts a fresh execution at 60s and 61s', async () => {
+    const options = {
+      eventId: 20,
+      entryIds: [20, 10, 20],
+      queueKey: 'final-profiles',
+      deduplicationId: 'final-profile-list',
+      deduplicationCadenceMs: 60_000,
+    };
+    const first = await enqueueEntryInfoSyncJob(TEST_SEASON, 'reconcile', options);
+    completedJobs.push({
+      id: first.id!,
+      name: first.name,
+      data: { ...first.data, requestWatermark: '2026-08-01T11:00:00.000001Z' },
+    });
+    const start = Date.parse(first.data.triggeredAt);
+    const now = spyOn(Date, 'now');
+    try {
+      const repeat = () =>
+        enqueueEntryInfoSyncJob(TEST_SEASON, 'reconcile', { ...options, entryIds: [10, 20] });
+      now.mockReturnValue(start + 59_000);
+      expect((await repeat()).id).toBe(first.id);
+      expect(addCalls).toHaveLength(1);
+      now.mockReturnValue(start + 60_000);
+      const exact = await repeat();
+      expect(exact.id).not.toBe(first.id);
+      now.mockReturnValue(start + 61_000);
+      const late = await repeat();
+      expect(late.id).not.toBe(first.id);
+      expect(late.id).not.toBe(exact.id);
+      expect(addCalls[1].opts.deduplication).toEqual(addCalls[0].opts.deduplication);
+      expect(addCalls[2].opts.deduplication).toEqual(addCalls[0].opts.deduplication);
+    } finally {
+      now.mockRestore();
+    }
+  });
+
+  test('bridges a matching active legacy job but never swallows a different list, event or stronger fence', async () => {
+    const options = {
+      eventId: 20,
+      entryIds: [10, 20],
+      queueKey: 'final-transfers',
+      deduplicationId: 'final-transfers-list',
+      deduplicationCadenceMs: 60_000,
+      freshAfter: '2026-08-01T11:00:00.000001Z',
+    };
+    const repeat = (extra = {}) =>
+      enqueueEntryTransfersSyncJob(TEST_SEASON, 'catchup', { ...options, ...extra });
+    const base = await repeat();
+    pendingJobs.push({
+      id: 'legacy-active',
+      name: base.name,
+      data: {
+        ...base.data,
+        entryIds: [20, 10, 20],
+        deduplicationId: undefined,
+        triggeredAt: new Date(Date.now() - 90_000).toISOString(),
+      },
+    });
+    expect((await repeat()).id).toBe('legacy-active');
+    pendingJobs[0].data.deduplicationId = options.deduplicationId;
+    expect((await repeat()).id).toBe('legacy-active');
+    for (const extra of [
+      { eventId: 21 },
+      { entryIds: [10] },
+      { freshAfter: '2026-08-01T11:00:00.000002Z' },
+      { requestWatermark: '2026-08-01T12:00:00.000001Z' },
+    ]) {
+      expect((await repeat(extra)).id).not.toBe('legacy-active');
+      expect(addCalls.at(-1)!.opts.deduplication).not.toEqual(addCalls[0].opts.deduplication);
+    }
+    expect(addCalls).toHaveLength(5);
   });
 
   test('keeps explicit cron fan-out single-flight until the job settles', async () => {
