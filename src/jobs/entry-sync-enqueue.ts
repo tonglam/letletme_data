@@ -276,7 +276,8 @@ async function enqueueEntrySyncJobWithOutcome(
         job.data.seasonId === season.seasonId &&
         job.data.source === 'manual' &&
         job.data.queueKey === 'manual' &&
-        job.data.entryIds === undefined;
+        // A failed-ID retry carries the cursor of the scan it must resume.
+        (job.data.entryIds === undefined || job.data.resumeAfterEntryId !== undefined);
       const root = await queue.getJob(`${jobName}-${season.seasonCode}-manual-chunk-${chunkKey}`);
       if (
         root &&

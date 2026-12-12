@@ -294,6 +294,54 @@ describe('entry-sync enqueue runId propagation', () => {
     expect(addCalls).toHaveLength(0);
   });
 
+  test('does not treat an independent manual list retry as a scan', async () => {
+    pendingJobs.push({
+      id: 'list-retry',
+      name: 'entry-picks',
+      data: {
+        seasonId: TEST_SEASON.seasonId,
+        seasonCode: TEST_SEASON.seasonCode,
+        source: 'manual',
+        queueKey: 'manual',
+        eventId: 12,
+        runId: 'list-run',
+        executionIntent: 'retry',
+        entryIds: [123],
+      },
+    });
+
+    const fresh = await enqueueEntryPicksSyncJob(TEST_SEASON, 'manual');
+    expect(fresh.id).toBe('entry-picks-2627-manual-chunk-0');
+    expect(addCalls).toHaveLength(1);
+  });
+
+  test('reuses a manual scan retry only while its resolved event is current', async () => {
+    pendingJobs.push({
+      id: 'retry-only',
+      name: 'entry-picks',
+      data: {
+        seasonId: TEST_SEASON.seasonId,
+        seasonCode: TEST_SEASON.seasonCode,
+        source: 'manual',
+        queueKey: 'manual',
+        eventId: 12,
+        runId: 'existing-run',
+        executionIntent: 'retry',
+        entryIds: [123],
+        resumeAfterEntryId: 500,
+      },
+    });
+
+    const reused = await enqueueEntryPicksSyncJob(TEST_SEASON, 'manual');
+    expect(reused.id).toBe('retry-only');
+    expect(addCalls).toHaveLength(0);
+
+    currentEventId = 13;
+    const fresh = await enqueueEntryPicksSyncJob(TEST_SEASON, 'manual');
+    expect(fresh.id).toBe('entry-picks-2627-manual-chunk-0');
+    expect(addCalls).toHaveLength(1);
+  });
+
   test('does not reuse a resolved continuation after the current event advances', async () => {
     pendingJobs.push({
       id: 'entry-picks-2627-manual-chunk-500-event-12',
