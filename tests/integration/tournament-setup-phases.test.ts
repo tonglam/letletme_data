@@ -678,7 +678,7 @@ for (const intent of ['resume', 'roster-retry'] as const) {
     );
     const setupQueue = spyOn(setupJobs, 'findTournamentSetupJob').mockResolvedValue(null);
     await sql`UPDATE competition.tournaments SET state='inactive', roster_sync_status=${intent === 'resume' ? 'processing' : 'pending'},
-    setup_status='pending',setup_phase='queued',setup_progress_updated_at='2095-01-01',
+    setup_status='pending',setup_phase='queued',setup_progress_updated_at='2095-01-01T00:00:00Z',
     roster_sync_execution_id=gen_random_uuid() WHERE season_id=${season.seasonId} AND tournament_id=${tournamentId}`;
     await processTournamentSetupJob({
       id: 'integration-resume-before-handoff',
@@ -851,7 +851,7 @@ for (const rosterStatus of ['failed', 'processing'] as const) {
     let preparedMarkerForAssertion: string | undefined;
     await sql`UPDATE competition.tournaments SET state='inactive',roster_sync_status=${rosterStatus},
     setup_status='failed',setup_phase='failed',setup_error='terminal resume failure',
-    setup_progress_updated_at='2095-01-01' WHERE season_id=${season.seasonId} AND tournament_id=${tournamentId}`;
+    setup_progress_updated_at='2095-01-01T00:00:00Z' WHERE season_id=${season.seasonId} AND tournament_id=${tournamentId}`;
     spyOn(setupJobs, 'enqueueTournamentSetup').mockImplementation(
       async (_season, id, source, options) => {
         const preparedRetryMarker = await options?.prepareEnqueue?.();
@@ -944,31 +944,40 @@ test('prepared setup retry marker runs without an official roster resume', async
   const seasonJobs = await import('../../src/services/season-scoped-job.service');
   const setup = await import('../../src/services/tournament-setup.service');
   const { processTournamentSetupJob } = await import('../../src/workers/tournament-setup.worker');
-  const preparedRetryMarker = '2095-01-02 00:00:00+00';
+  const preparedRetryMarker = '2095-01-02 08:00:00.000123+08';
   spyOn(seasonJobs, 'requireCurrentSeasonForJob').mockResolvedValue(season);
   const run = spyOn(setup, 'setupTournamentStructure').mockResolvedValue(undefined);
   await sql`UPDATE competition.tournaments
     SET state='active', roster_sync_status='ready', setup_status='processing', setup_phase='building_structure',
-        setup_progress_updated_at=${preparedRetryMarker}
+        setup_progress_updated_at='2095-01-02 00:00:00.000123+00'
     WHERE season_id=${season.seasonId} AND tournament_id=${tournamentId}`;
 
-  await processTournamentSetupJob({
-    id: 'integration-prepared-ordinary-retry',
-    name: 'tournament-setup',
-    queueName: 'tournament-setup',
-    data: {
-      ...season,
-      tournamentId,
-      source: 'manual',
-      triggeredAt: new Date().toISOString(),
-      preparedRetryMarker,
-    },
-    attemptsMade: 0,
-    opts: { attempts: 3 },
-    updateProgress: async () => {},
-  } as never);
+  const deliver = (marker: string) =>
+    processTournamentSetupJob({
+      id: 'integration-prepared-ordinary-retry',
+      name: 'tournament-setup',
+      queueName: 'tournament-setup',
+      data: {
+        ...season,
+        tournamentId,
+        source: 'manual',
+        triggeredAt: new Date().toISOString(),
+        preparedRetryMarker: marker,
+      },
+      attemptsMade: 0,
+      opts: { attempts: 3 },
+      updateProgress: async () => {},
+    } as never);
 
+  await deliver('2095-01-02 08:00:00.000122+08');
+  expect(run).not.toHaveBeenCalled();
+  await deliver(preparedRetryMarker);
   expect(run).toHaveBeenCalledTimes(1);
+  const [saved] = await sql`
+    SELECT setup_progress_updated_at = timestamptz '2095-01-02 00:00:00.000123+00' AS exact
+    FROM competition.tournaments WHERE season_id=${season.seasonId} AND tournament_id=${tournamentId}
+  `;
+  expect(saved.exact).toBe(true);
   expect(run).toHaveBeenCalledWith(
     season,
     tournamentId,
