@@ -616,6 +616,18 @@ describe('immutable Redis publication', () => {
     expect(touchedTtl).toBeGreaterThan(0);
     expect(touchedTtl).toBeLessThanOrEqual(initialTtl);
 
+    const late = await touchLivePublicationV2(
+      finalized.publication,
+      '2026-08-09T04:00:28.000Z',
+      '2026-08-09T04:00:58.000Z',
+      redis,
+    );
+    expect(late).toMatchObject({
+      sourceCheckedAt: '2026-08-09T04:00:30.000Z',
+      expectedNextCheckAt: '2026-08-09T04:01:00.000Z',
+    });
+    expect(await redis.pttl(liveV2Key(LIVE_SCOPE, 'active'))).toBeLessThanOrEqual(touchedTtl);
+
     await markLivePublicationCheckpointedV2(
       finalized.publication,
       '2026-08-09T04:01:00.000Z',
