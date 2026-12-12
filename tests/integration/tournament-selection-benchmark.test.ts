@@ -72,7 +72,7 @@ async function cleanup(): Promise<void> {
   await refreshSelectionView();
 }
 
-async function seed(): Promise<void> {
+async function seed(): Promise<number[]> {
   const sql = await getDbClient();
   await cleanup();
 
@@ -256,10 +256,14 @@ async function seed(): Promise<void> {
   await sql`ANALYZE competition.tournament_entries`;
   await sql`ANALYZE competition.entry_event_picks`;
   await sql`ANALYZE competition.entry_event_transfers`;
+  return playerIds.sort((a, b) => a - b);
 }
 
 describe.skipIf(!enabled)('P5 reporting performance budgets', () => {
-  beforeAll(seed);
+  let expectedPlayerIds: number[];
+  beforeAll(async () => {
+    expectedPlayerIds = await seed();
+  });
   afterAll(async () => {
     try {
       await cleanup();
@@ -325,52 +329,68 @@ describe.skipIf(!enabled)('P5 reporting performance budgets', () => {
     expect(refreshMs).toBeLessThanOrEqual(30_000);
   }, 60_000);
 
-  test('meets selection and player-summary cold database p95 budgets', async () => {
+  test('checks first read results and warmed selection and player-summary p95 budgets', async () => {
     const sql = await getDbClient();
-    const [subject] = await sql<Array<{ element_id: number }>>`
-      SELECT element_id
+    const [subject] = await sql<
+      Array<{ element_id: number; gameweeks_available: number; total_points: number }>
+    >`
+      SELECT element_id, count(event_id)::integer AS gameweeks_available,
+             coalesce(sum(total_points), 0)::integer AS total_points
       FROM fpl.player_gameweek_stats
       WHERE season_id = 2025
       GROUP BY element_id
       ORDER BY count(*) DESC, element_id
       LIMIT 1
     `;
-    expect(subject?.element_id).toBeGreaterThan(0);
+    if (!subject) throw new Error('Missing 2025 player gameweek fixture');
+    expect(subject.gameweeks_available).toBeGreaterThan(0);
 
+    const readPair = async () => {
+      const selectionStart = performance.now();
+      const rows = await sql`
+        SELECT *
+        FROM reporting.tournament_selection_stats
+        WHERE tournament_id = ${TOURNAMENT_ID} AND event_id = 1
+        ORDER BY selected_count DESC, element_id
+        LIMIT 15
+      `;
+      const selectionMs = performance.now() - selectionStart;
+
+      const summaryStart = performance.now();
+      const summaries = await sql`
+        SELECT *
+        FROM reporting.player_season_summaries
+        WHERE season_id = 2025 AND element_id = ${subject.element_id}
+      `;
+      const summaryMs = performance.now() - summaryStart;
+
+      expect(rows).toHaveLength(PICKS_PER_ENTRY);
+      for (const [index, row] of rows.entries()) {
+        expect(row).toMatchObject({
+          tournament_id: TOURNAMENT_ID,
+          season_id: SEASON_ID,
+          event_id: 1,
+          element_id: expectedPlayerIds[index],
+          selected_count: ENTRY_COUNT,
+          total_entries: ENTRY_COUNT,
+        });
+      }
+      expect(summaries).toHaveLength(1);
+      expect(summaries[0]).toMatchObject({ season_id: 2025, ...subject });
+      return { selectionMs, summaryMs };
+    };
+
+    const firstRead = await readPair();
+    const warmups = 5;
+    for (let iteration = 0; iteration < warmups; iteration += 1) {
+      await readPair();
+    }
     const selectionSamples: number[] = [];
     const summarySamples: number[] = [];
-    for (let iteration = 0; iteration < 5; iteration += 1) {
-      await sql`
-        SELECT *
-        FROM reporting.tournament_selection_stats
-        WHERE tournament_id = ${TOURNAMENT_ID} AND event_id = 1
-        ORDER BY selected_count DESC, element_id
-        LIMIT 15
-      `;
-      await sql`
-        SELECT *
-        FROM reporting.player_season_summaries
-        WHERE season_id = 2025 AND element_id = ${subject?.element_id ?? 0}
-      `;
-    }
     for (let iteration = 0; iteration < 30; iteration += 1) {
-      let startedAt = performance.now();
-      await sql`
-        SELECT *
-        FROM reporting.tournament_selection_stats
-        WHERE tournament_id = ${TOURNAMENT_ID} AND event_id = 1
-        ORDER BY selected_count DESC, element_id
-        LIMIT 15
-      `;
-      selectionSamples.push(performance.now() - startedAt);
-
-      startedAt = performance.now();
-      await sql`
-        SELECT *
-        FROM reporting.player_season_summaries
-        WHERE season_id = 2025 AND element_id = ${subject?.element_id ?? 0}
-      `;
-      summarySamples.push(performance.now() - startedAt);
+      const { selectionMs, summaryMs } = await readPair();
+      selectionSamples.push(selectionMs);
+      summarySamples.push(summaryMs);
     }
 
     const selection = summarize(selectionSamples);
@@ -378,13 +398,17 @@ describe.skipIf(!enabled)('P5 reporting performance budgets', () => {
     process.stdout.write(
       `${JSON.stringify({
         benchmark: 'reporting-db-reads',
-        samples: 30,
+        warmups,
+        samples: selectionSamples.length,
+        sampleType: 'warmed',
         selection: {
+          firstReadMs: Number(firstRead.selectionMs.toFixed(3)),
           p50Ms: Number(selection.p50Ms.toFixed(3)),
           p95Ms: Number(selection.p95Ms.toFixed(3)),
           maxMs: Number(selection.maxMs.toFixed(3)),
         },
         playerSummary: {
+          firstReadMs: Number(firstRead.summaryMs.toFixed(3)),
           p50Ms: Number(playerSummary.p50Ms.toFixed(3)),
           p95Ms: Number(playerSummary.p95Ms.toFixed(3)),
           maxMs: Number(playerSummary.maxMs.toFixed(3)),
