@@ -141,7 +141,10 @@ function sanitizeCursor(value: number | undefined): number {
   return Math.floor(value);
 }
 
-const RECENT_COMPLETED_DEDUPLICATION_SCAN_LIMIT = 500;
+function isPendingEntrySyncState(state: string): boolean {
+  // BullMQ reports jobs in a paused list as waiting.
+  return state === 'waiting' || state === 'active' || state === 'delayed';
+}
 
 function matchesExplicitDeduplicationScope(
   job: Job<EntrySyncJobData>,
@@ -195,19 +198,32 @@ function matchesExplicitDeduplicationScope(
 async function findReusableExplicitDeduplicationJob(
   input: Parameters<typeof matchesExplicitDeduplicationScope>[1] & {
     cadenceMs: number;
+    redisDeduplicationId: string;
     queue: typeof entrySyncQueue;
   },
 ): Promise<{ job: Job<EntrySyncJobData>; reason: 'non-terminal' | 'cadence' } | null> {
+  const id = await input.queue.getDeduplicationJobId(input.redisDeduplicationId);
+  if (id) {
+    const [indexed, state] = await Promise.all([
+      input.queue.getJob(id),
+      input.queue.getJobState(id),
+    ]);
+    if (
+      indexed &&
+      isPendingEntrySyncState(state) &&
+      matchesExplicitDeduplicationScope(indexed, input)
+    ) {
+      return { job: indexed, reason: 'non-terminal' };
+    }
+  }
+
+  // Older jobs and continuations can lack the current lifecycle key.
   const nonTerminalJobs = await input.queue.getJobs(['waiting', 'delayed', 'active', 'paused']);
   const nonTerminal = nonTerminalJobs.find((job) => matchesExplicitDeduplicationScope(job, input));
   if (nonTerminal) return { job: nonTerminal, reason: 'non-terminal' };
 
-  const completedJobs = await input.queue.getJobs(
-    ['completed'],
-    0,
-    RECENT_COMPLETED_DEDUPLICATION_SCAN_LIMIT - 1,
-    false,
-  );
+  // The queue bounds retention. A second cutoff can hide a retained match.
+  const completedJobs = await input.queue.getJobs(['completed']);
   const nowMs = Date.now();
   const recentCompleted = completedJobs
     .filter((job) => matchesExplicitDeduplicationScope(job, input))
@@ -244,6 +260,10 @@ async function enqueueEntrySyncJobWithOutcome(
     const concurrency = sanitizePositiveInt(options.concurrency, ENTRY_SYNC_DEFAULT_CONCURRENCY);
     const throttleMs = sanitizePositiveInt(options.throttleMs, ENTRY_SYNC_DEFAULT_THROTTLE_MS);
 
+    const chunkKey =
+      options.eventId !== undefined
+        ? `${afterEntryId}-event-${options.eventId}`
+        : `${afterEntryId}`;
     const isManualScanRoot =
       source === 'manual' &&
       options.entryIds === undefined &&
@@ -251,14 +271,24 @@ async function enqueueEntrySyncJobWithOutcome(
       options.runId === undefined &&
       options.queueKey === undefined;
     if (isManualScanRoot) {
+      const isManualScan = (job: Job<EntrySyncJobData>) =>
+        job.name === jobName &&
+        job.data.seasonId === season.seasonId &&
+        job.data.source === 'manual' &&
+        job.data.queueKey === 'manual' &&
+        job.data.entryIds === undefined;
+      const root = await queue.getJob(`${jobName}-${season.seasonCode}-manual-chunk-${chunkKey}`);
+      if (
+        root &&
+        isManualScan(root) &&
+        root.data.eventId === options.eventId &&
+        isPendingEntrySyncState(await root.getState())
+      ) {
+        return { job: root, dedupReused: true };
+      }
       const pendingJobs = await queue.getJobs(['waiting', 'delayed', 'active', 'paused']);
       const hasEventScopedManualScan = pendingJobs.some(
-        (job) =>
-          job.name === jobName &&
-          job.data.seasonId === season.seasonId &&
-          job.data.source === 'manual' &&
-          job.data.eventId !== undefined &&
-          job.data.queueKey === 'manual',
+        (job) => isManualScan(job) && job.data.eventId !== undefined,
       );
       // Results/picks/transfers roots historically omitted eventId and let the
       // worker resolve it. Once a continuation has resolved its target, an
@@ -271,17 +301,7 @@ async function enqueueEntrySyncJobWithOutcome(
           ? (await getCurrentEvent(season))?.id
           : undefined);
       const existingManualScan = pendingJobs.find(
-        (job) =>
-          job.name === jobName &&
-          job.data.seasonId === season.seasonId &&
-          job.data.source === 'manual' &&
-          // Manual scans are event-scoped when a target GW is supplied. An
-          // unscoped root is resolved before this reuse check when a resolved
-          // continuation is present, so it cannot reuse a prior GW's chain.
-          (resolvedManualEventId === undefined
-            ? job.data.eventId === undefined
-            : job.data.eventId === resolvedManualEventId) &&
-          job.data.queueKey === 'manual',
+        (job) => isManualScan(job) && job.data.eventId === resolvedManualEventId,
       );
       if (existingManualScan) {
         logInfo('Entry sync manual scan already active; reusing existing', {
@@ -348,7 +368,7 @@ async function enqueueEntrySyncJobWithOutcome(
           ...listScope,
         })
       : explicitDeduplicationId;
-    if (explicitDeduplicationId && explicitDeduplicationCadenceMs) {
+    if (explicitDeduplicationId && redisDeduplicationId && explicitDeduplicationCadenceMs) {
       const reusable = await findReusableExplicitDeduplicationJob({
         jobName,
         season,
@@ -357,6 +377,7 @@ async function enqueueEntrySyncJobWithOutcome(
         queueKey: tableScanQueueKey,
         deduplicationId: explicitDeduplicationId,
         listScope,
+        redisDeduplicationId,
         cadenceMs: explicitDeduplicationCadenceMs,
         queue,
       });
@@ -411,10 +432,6 @@ async function enqueueEntrySyncJobWithOutcome(
       bootstrapGateRequired: options.bootstrapGateRequired,
     };
 
-    const chunkKey =
-      options.eventId !== undefined
-        ? `${afterEntryId}-event-${options.eventId}`
-        : `${afterEntryId}`;
     const entryListContentKey = hashEntryListContentKey(
       listScope?.entryIds ?? options.entryIds ?? [],
       options.eventId,

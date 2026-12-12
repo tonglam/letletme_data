@@ -11,6 +11,9 @@ const pendingJobs: Array<{
   data: Record<string, unknown>;
 }> = [];
 const completedJobs: typeof pendingJobs = [];
+let directJob: ((typeof pendingJobs)[number] & { getState: () => Promise<string> }) | undefined;
+let directDeduplicationKey: string | undefined;
+let scans = 0;
 let returnedJobData: Record<string, unknown> | undefined;
 let persistedJobData: Record<string, unknown> | undefined;
 let persistedJobMissing = false;
@@ -25,8 +28,14 @@ mock.module('../../src/queues/entry-sync.queue', () => ({
   ENTRY_SYNC_DEFAULT_THROTTLE_MS: 150,
   entrySyncQueue: {
     name: 'entry-sync',
-    getJobs: async (states: string[]) =>
-      states.includes('completed') ? completedJobs : pendingJobs,
+    getDeduplicationJobId: async (key: string) =>
+      key === directDeduplicationKey ? directJob?.id : null,
+    getJobState: async (id: string) => (directJob?.id === id ? directJob.getState() : 'unknown'),
+    getJobs: async (states: string[], start = 0, end = -1) => {
+      scans++;
+      const jobs = states.includes('completed') ? completedJobs : pendingJobs;
+      return jobs.slice(start, end < 0 ? undefined : end + 1);
+    },
     add: async (name: string, data: Record<string, unknown>, opts: Record<string, unknown>) => {
       addCalls.push({ name, data, opts });
       return {
@@ -37,6 +46,7 @@ mock.module('../../src/queues/entry-sync.queue', () => ({
     },
     getJob: async (id: string) => {
       getJobCalls.push(id);
+      if (directJob?.id === id) return directJob;
       if (persistedJobMissing) return null;
       const lastCall = addCalls.at(-1);
       if (!lastCall) return null;
@@ -112,6 +122,78 @@ describe('entry-sync enqueue runId propagation', () => {
     persistedJobMissing = false;
     getJobCalls.length = 0;
     currentEventId = 12;
+    directJob = undefined;
+    directDeduplicationKey = undefined;
+    scans = 0;
+  });
+
+  test('checks the effective deduplication key before reading any queue ranges', async () => {
+    const options = {
+      eventId: 20,
+      entryIds: [10, 20],
+      deduplicationId: 'transfers',
+      deduplicationCadenceMs: 60_000,
+    };
+    const send = () => enqueueEntryTransfersSyncJob(TEST_SEASON, 'catchup', options);
+    const job = await send();
+    directDeduplicationKey = (addCalls[0].opts.deduplication as { id: string }).id;
+    expect(directDeduplicationKey).not.toBe(options.deduplicationId);
+    directJob = {
+      id: job.id!,
+      name: job.name,
+      data: { ...job.data },
+      getState: async () => 'active',
+    };
+    scans = 0;
+    expect((await send()).id).toBe(job.id);
+    expect(scans).toBe(0);
+    expect(addCalls).toHaveLength(1);
+
+    const original = directJob;
+    pendingJobs.push({ ...original, id: 'legacy' });
+    directJob = { ...original, getState: async () => 'failed' };
+    expect((await send()).id).toBe('legacy');
+    directJob = { ...original, data: { ...original.data, eventId: 21 } };
+    expect((await send()).id).toBe('legacy');
+    expect(addCalls).toHaveLength(1);
+  });
+
+  test('reads a matching manual root directly and keeps the continuation search on a miss', async () => {
+    const send = () => enqueueEntryPicksSyncJob(TEST_SEASON, 'manual');
+    const job = await send();
+    directJob = {
+      id: job.id!,
+      name: job.name,
+      data: { ...job.data },
+      getState: async () => 'waiting',
+    };
+    scans = 0;
+    expect((await send()).id).toBe(job.id);
+    expect(scans).toBe(0);
+    pendingJobs.push({
+      ...directJob,
+      id: 'continued',
+      data: { ...job.data, eventId: 12, afterEntryId: 100 },
+    });
+    directJob.getState = async () => 'completed';
+    expect((await send()).id).toBe('continued');
+    expect(addCalls).toHaveLength(1);
+  });
+
+  test('checks the entire retained completion set even if the matching record is past 500', async () => {
+    const send = () =>
+      enqueueEntryInfoSyncJob(TEST_SEASON, 'reconcile', {
+        entryIds: [10],
+        deduplicationId: 'infos',
+        deduplicationCadenceMs: 60_000,
+      });
+    const job = await send();
+    for (let i = 0; i < 501; i++) {
+      completedJobs.push({ id: String(i), name: job.name, data: { ...job.data, entryIds: [20] } });
+    }
+    completedJobs.push({ id: job.id!, name: job.name, data: { ...job.data } });
+    expect((await send()).id).toBe(job.id);
+    expect(addCalls).toHaveLength(1);
   });
 
   test('uses provided runId in chunk job ID', async () => {

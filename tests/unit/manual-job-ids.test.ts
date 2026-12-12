@@ -20,7 +20,9 @@ mock.module('../../src/queues/entry-sync.queue', () => ({
     getJobs: async () => [],
     getJob: async (id: string) => {
       const lastCall = entrySyncAddCalls.at(-1);
-      return lastCall ? { id, name: lastCall.name, data: lastCall.data } : null;
+      return lastCall
+        ? { id, name: lastCall.name, data: lastCall.data, getState: async () => 'completed' }
+        : null;
     },
     add: async (name: string, data: Record<string, unknown>, opts: Record<string, unknown>) => {
       entrySyncAddCalls.push({ name, data, opts });
