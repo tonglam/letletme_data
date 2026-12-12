@@ -838,14 +838,13 @@ if sequence < candidate.generation then redis.call('SET', KEYS[3], tostring(cand
 return {'published', previous_result}
 `;
 
-const PROMOTE_ENTRY_SCRIPT = `
-local candidate = cjson.decode(ARGV[1])
+const TIMESTAMP_KEY_SCRIPT = `
 local function timestamp_key(value)
   if type(value) ~= 'string' then return '' end
   local prefix, fraction = string.match(value, '^(.-)%.([0-9]+)Z$')
   if prefix == nil then
     prefix = string.match(value, '^(.-)Z$')
-    if prefix == nil then return value end
+    if prefix == nil then return '' end
     fraction = ''
   end
   if string.len(fraction) < 6 then
@@ -855,6 +854,11 @@ local function timestamp_key(value)
   end
   return prefix .. '.' .. fraction .. 'Z'
 end
+`;
+
+const PROMOTE_ENTRY_SCRIPT = `
+local candidate = cjson.decode(ARGV[1])
+${TIMESTAMP_KEY_SCRIPT}
 local function valid_generation(value)
   return type(value) == 'number' and value > 0 and value <= 9007199254740991 and value == math.floor(value)
 end
@@ -900,6 +904,13 @@ local same_boundary_rebind = ARGV[9] == '1' and correction_boundary ~= '' and co
   candidate.state == 'FINAL' and current and current_state == 'FINAL' and current_source_key ~= '' and candidate_source_key ~= '' and
   current_source_key == correction_key and candidate_source_key == correction_key
 local replacing_final = advancing_final or same_boundary_rebind
+-- Recheck the observed source after allocation. A slower provisional writer
+-- must not overtake a newer publication or a same-generation heartbeat.
+if current and candidate.state == 'PROVISIONAL' and
+  (candidate_source_key < current_source_key or
+    (candidate_source_key == current_source_key and candidate.item.sha256 ~= current.item.sha256)) then
+  return {'stale', current_raw}
+end
 if current_state == 'FINAL' and current and not replacing_final then return {'stale', current_raw} end
 local item = candidate.item
 local candidate_payload = ARGV[7] or ''
@@ -1130,17 +1141,13 @@ local raw = redis.call('GET', KEYS[1])
 if not raw then return {'missing'} end
 local ok, value = pcall(cjson.decode, raw)
 if not ok or value.publicationId ~= ARGV[1] or value.generation ~= tonumber(ARGV[2]) then return {'changed'} end
-local ttl = redis.call('PTTL', KEYS[1])
-if ttl == -2 then return {'changed'} end
+${TIMESTAMP_KEY_SCRIPT}
+if timestamp_key(ARGV[3]) <= timestamp_key(value.sourceCheckedAt) then return {'stale', raw} end
 value.sourceCheckedAt = ARGV[3]
 value.expectedNextCheckAt = ARGV[4] == '' and cjson.null or ARGV[4]
 local encoded = cjson.encode(value)
-if ttl > 0 then
-  redis.call('SET', KEYS[1], encoded, 'PX', ttl)
-else
-  redis.call('SET', KEYS[1], encoded)
-end
-return {'touched', cjson.encode(value)}
+redis.call('SET', KEYS[1], encoded, 'KEEPTTL')
+return {'touched', encoded}
 `;
 
 // An unchanged entry-picks observation still advances the source watermark,
@@ -1154,34 +1161,15 @@ local ok, value = pcall(cjson.decode, raw)
 if not ok or value.contractVersion ~= 'live-points-v2' or
    value.publicationId ~= ARGV[1] or value.generation ~= tonumber(ARGV[2]) or
    value.state ~= 'PROVISIONAL' then return {'changed'} end
-local function timestamp_key(value)
-  if type(value) ~= 'string' then return '' end
-  local prefix, fraction = string.match(value, '^(.-)%.([0-9]+)Z$')
-  if prefix == nil then
-    prefix = string.match(value, '^(.-)Z$')
-    if prefix == nil then return '' end
-    fraction = ''
-  end
-  if string.len(fraction) < 6 then
-    fraction = fraction .. string.rep('0', 6 - string.len(fraction))
-  else
-    fraction = string.sub(fraction, 1, 6)
-  end
-  return prefix .. '.' .. fraction .. 'Z'
-end
+${TIMESTAMP_KEY_SCRIPT}
 local current_source = timestamp_key(value.sourceCheckedAt)
 local candidate_source = timestamp_key(ARGV[3])
 if candidate_source == '' then return {'invalid'} end
-if current_source ~= '' and current_source > candidate_source then return {'stale', raw} end
-local ttl = redis.call('PTTL', KEYS[1])
-if ttl == -2 then return {'changed'} end
+if current_source ~= '' and current_source >= candidate_source then return {'stale', raw} end
 value.sourceCheckedAt = ARGV[3]
+value.checkpointedAt = cjson.null
 local encoded = cjson.encode(value)
-if ttl > 0 then
-  redis.call('SET', KEYS[1], encoded, 'PX', ttl)
-else
-  redis.call('SET', KEYS[1], encoded)
-end
+redis.call('SET', KEYS[1], encoded, 'KEEPTTL')
 return {'touched', encoded}
 `;
 
@@ -1202,38 +1190,29 @@ end
 return {'checkpointed', cjson.encode(value)}
 `;
 
+// A previous pointer is a read fallback only. A touch can supersede a write
+// without changing the generation, so fence both checks and the marker on
+// the observed source and immutable item as well.
 const CHECKPOINT_ENTRY_SCRIPT = `
-for index = 1, 2 do
-  local raw = redis.call('GET', KEYS[index])
-  if raw then
-    local ok, value = pcall(cjson.decode, raw)
-    if ok and value.publicationId == ARGV[1] and value.generation == tonumber(ARGV[2]) then
-      local ttl = redis.call('PTTL', KEYS[index])
-      if ttl == -2 then return {'changed'} end
-      value.checkpointedAt = ARGV[3]
-      local encoded = cjson.encode(value)
-      if ttl > 0 then
-        redis.call('SET', KEYS[index], encoded, 'PX', ttl)
-      else
-        redis.call('SET', KEYS[index], encoded)
-      end
-      return {'checkpointed', cjson.encode(value)}
-    end
-  end
-end
-return {'changed'}
-`;
-
-// Marker-only checkpoint success is valid only while the same publication is
-// still the active serving head.  Keep the identity check in Redis Lua so a
-// concurrent promotion cannot interleave between the read and the decision.
-const CHECKPOINT_ENTRY_ACTIVE_FENCE_SCRIPT = `
 local raw = redis.call('GET', KEYS[1])
 if not raw then return {'changed'} end
 local ok, value = pcall(cjson.decode, raw)
-if not ok or value.publicationId ~= ARGV[1] or value.generation ~= tonumber(ARGV[2]) then return {'changed'} end
-if value.checkpointedAt == nil or value.checkpointedAt == cjson.null then return {'changed'} end
-return {'checkpointed'}
+if not ok or value.publicationId ~= ARGV[1] or value.generation ~= tonumber(ARGV[2]) or
+   value.sourceCheckedAt ~= ARGV[3] or type(value.item) ~= 'table' or
+   value.item.sha256 ~= ARGV[4] or value.item.key ~= KEYS[2] or
+   redis.call('STRLEN', KEYS[2]) ~= value.item.bytes or
+   redis.call('GET', KEYS[2] .. ':meta') ~= tostring(value.item.count) .. '|' .. tostring(value.item.bytes) .. '|' .. ARGV[4] then
+  return {'changed'}
+end
+if ARGV[5] == 'active' then return {'active'} end
+if ARGV[5] == 'checkpointed' then
+  if value.checkpointedAt == nil or value.checkpointedAt == cjson.null then return {'changed'} end
+  return {'checkpointed'}
+end
+value.checkpointedAt = ARGV[5]
+local encoded = cjson.encode(value)
+redis.call('SET', KEYS[1], encoded, 'KEEPTTL')
+return {'checkpointed', encoded}
 `;
 
 const CLEAR_CHECKPOINT_DESIRED_SCRIPT = `
@@ -1241,10 +1220,12 @@ local raw = redis.call('GET', KEYS[1])
 if not raw then return 0 end
 local ok, value = pcall(cjson.decode, raw)
 if not ok or value.publicationId ~= ARGV[1] or value.generation ~= tonumber(ARGV[2]) then return 0 end
+if ARGV[3] and value.sourceCheckedAt ~= ARGV[3] then return 0 end
 return redis.call('DEL', KEYS[1])
 `;
 
 const SET_CHECKPOINT_DESIRED_SCRIPT = `
+${TIMESTAMP_KEY_SCRIPT}
 local existing_raw = redis.call('GET', KEYS[1])
 local payload = ARGV[3]
 if existing_raw then
@@ -1255,6 +1236,10 @@ if existing_raw then
       return {'kept', existing_raw}
     end
     if existing.generation == candidate_generation and existing.publicationId ~= ARGV[1] then
+      return {'kept', existing_raw}
+    end
+    if ARGV[5] and existing.generation == candidate_generation and
+       timestamp_key(existing.sourceCheckedAt) > timestamp_key(ARGV[5]) then
       return {'kept', existing_raw}
     end
     -- Keep the age of the first outstanding obligation while moving its
@@ -2063,11 +2048,13 @@ export async function touchLivePublicationV2(
       liveV2Key(scope, 'active'),
       publication.publicationId,
       String(publication.generation),
-      sourceDate(sourceCheckedAt),
+      typeof sourceCheckedAt === 'string' && /\.\d{4,}/.test(sourceCheckedAt)
+        ? exactTimestamp(sourceCheckedAt)
+        : sourceDate(sourceCheckedAt),
       expectedNextCheckAt == null ? '' : sourceDate(expectedNextCheckAt),
     ),
   );
-  return result[0] === 'touched'
+  return result[0] === 'touched' || result[0] === 'stale'
     ? parseLiveManifest(result[1] ?? null, scope)
     : readLivePublicationV2(scope, redis).then((value) => value?.publication ?? null);
 }
@@ -2788,57 +2775,50 @@ export async function readEntryLiveInputsV2(
   return result;
 }
 
+async function entryCheckpointFence(
+  publication: EntryLivePublicationV2,
+  action: 'active' | 'checkpointed' | { checkpointedAt: Date | string },
+  redisClient?: Redis,
+) {
+  const redis = redisClient ?? (await redisSingleton.getClient());
+  return promotionResult(
+    await redis.eval(
+      CHECKPOINT_ENTRY_SCRIPT,
+      2,
+      entryLiveV2Key(publication, 'active'),
+      publication.item.key,
+      publication.publicationId,
+      String(publication.generation),
+      publication.sourceCheckedAt,
+      publication.item.sha256,
+      typeof action === 'string' ? action : sourceDate(action.checkpointedAt),
+    ),
+  );
+}
+
 export async function markEntryPublicationCheckpointedV2(
   publication: EntryLivePublicationV2,
   checkpointedAt: Date | string,
   redisClient?: Redis,
 ): Promise<EntryLivePublicationV2 | null> {
-  const scope = {
-    season: publication.season,
-    eventId: publication.eventId,
-    entryId: publication.entryId,
-  } as const;
-  const redis = redisClient ?? (await redisSingleton.getClient());
-  const result = promotionResult(
-    await redis.eval(
-      CHECKPOINT_ENTRY_SCRIPT,
-      2,
-      entryLiveV2Key(scope, 'active'),
-      entryLiveV2Key(scope, 'previous'),
-      publication.publicationId,
-      String(publication.generation),
-      sourceDate(checkpointedAt),
-    ),
-  );
-  return result[0] === 'checkpointed' ? parseEntryManifest(result[1] ?? null, scope) : null;
+  const [status, raw] = await entryCheckpointFence(publication, { checkpointedAt }, redisClient);
+  return status === 'checkpointed' ? parseEntryManifest(raw ?? null, publication) : null;
 }
 
-/**
- * Atomically fence the marker-only checkpoint path to the current active
- * publication. A caller may have read a checkpointed publication just before
- * a newer generation was promoted; this Lua check prevents that stale read
- * from being reported as a durable success.
- */
+export async function isEntryPublicationActiveV2(
+  publication: EntryLivePublicationV2,
+  redisClient?: Redis,
+): Promise<boolean> {
+  return (await entryCheckpointFence(publication, 'active', redisClient))[0] === 'active';
+}
+
 export async function isEntryPublicationActiveAndCheckpointedV2(
   publication: EntryLivePublicationV2,
   redisClient?: Redis,
 ): Promise<boolean> {
-  const scope = {
-    season: publication.season,
-    eventId: publication.eventId,
-    entryId: publication.entryId,
-  } as const;
-  const redis = redisClient ?? (await redisSingleton.getClient());
-  const result = promotionResult(
-    await redis.eval(
-      CHECKPOINT_ENTRY_ACTIVE_FENCE_SCRIPT,
-      1,
-      entryLiveV2Key(scope, 'active'),
-      publication.publicationId,
-      String(publication.generation),
-    ),
+  return (
+    (await entryCheckpointFence(publication, 'checkpointed', redisClient))[0] === 'checkpointed'
   );
-  return result[0] === 'checkpointed';
 }
 
 /**
@@ -2877,6 +2857,7 @@ export async function setEntryCheckpointDesiredV2(
       String(desired.generation),
       JSON.stringify(desired),
       String(7 * 24 * 60 * 60),
+      desired.sourceCheckedAt,
     ),
   );
   const persisted = JSON.parse(result[1] ?? JSON.stringify(desired)) as unknown;
@@ -2949,6 +2930,7 @@ export async function clearEntryCheckpointDesiredV2(
         entryLiveV2CheckpointDesiredKey(scope),
         desired.publicationId,
         String(desired.generation),
+        desired.sourceCheckedAt,
       ),
     ) === 1
   );
