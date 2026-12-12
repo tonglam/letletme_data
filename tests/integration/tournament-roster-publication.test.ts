@@ -153,14 +153,16 @@ describe('authoritative tournament roster publication', () => {
     );
     expect(marker).toBeString();
 
-    const [prepared] = await sql<Array<{ rosterSyncStatus: string | null; marker: string | null }>>`
+    const [prepared] = await sql<
+      Array<{ rosterSyncStatus: string | null; marker_matches: boolean }>
+    >`
       SELECT
         roster_sync_status AS "rosterSyncStatus",
-        setup_progress_updated_at::text AS marker
+        setup_progress_updated_at = ${marker}::text::timestamptz AS marker_matches
       FROM competition.tournaments
       WHERE season_id = ${SEASON_ID} AND tournament_id = ${TOURNAMENT_ID}
     `;
-    expect(prepared).toEqual({ rosterSyncStatus: 'failed', marker });
+    expect(prepared).toEqual({ rosterSyncStatus: 'failed', marker_matches: true });
     expect(
       await tournamentRosterRepository.claimUnlockedOfficialH2HRecovery(
         season,

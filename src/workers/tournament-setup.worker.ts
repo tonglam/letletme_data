@@ -163,6 +163,7 @@ export async function processTournamentSetupJob(job: Job<TournamentSetupJobData>
             const preparedStatus = await tournamentInfoRepository.findSetupStatus(
               season,
               job.data.tournamentId,
+              job.data.preparedRetryMarker,
             );
             const preparedRoster = await tournamentRosterRepository.findById(
               season,
@@ -171,7 +172,6 @@ export async function processTournamentSetupJob(job: Job<TournamentSetupJobData>
             if (
               preparedStatus?.setupStatus !== 'processing' ||
               !isReclaimableSetupPhase(preparedStatus.setupPhase) ||
-              preparedStatus.setupProgressUpdatedAt !== job.data.preparedRetryMarker ||
               (preparedRoster?.rosterMode === 'official_sync' &&
                 preparedRoster.rosterSyncStatus === 'pending')
             ) {
@@ -185,6 +185,7 @@ export async function processTournamentSetupJob(job: Job<TournamentSetupJobData>
             const markedStatus = await tournamentInfoRepository.findSetupStatus(
               season,
               job.data.tournamentId,
+              job.data.setupMarker,
             );
             const markedRoster = await tournamentRosterRepository.findById(
               season,
@@ -193,7 +194,6 @@ export async function processTournamentSetupJob(job: Job<TournamentSetupJobData>
             if (
               !['pending', 'processing'].includes(markedStatus?.setupStatus ?? '') ||
               !isReclaimableSetupPhase(markedStatus?.setupPhase) ||
-              markedStatus?.setupProgressUpdatedAt !== job.data.setupMarker ||
               (markedRoster?.rosterMode === 'official_sync' &&
                 markedRoster.rosterSyncStatus === 'pending')
             ) {

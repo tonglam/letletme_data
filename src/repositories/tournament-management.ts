@@ -83,10 +83,10 @@ export const createTournamentManagementRepository = () => ({
           setup_status AS "setupStatus",
           setup_phase AS "setupPhase",
           setup_error AS "setupError",
-          setup_progress_updated_at::text AS "setupProgressUpdatedAt",
+          (setup_progress_updated_at AT TIME ZONE 'UTC')::text || '+00' AS "setupProgressUpdatedAt",
           state,
           created_at::text AS "createdAt",
-          updated_at::text AS "updatedAt"
+          (updated_at AT TIME ZONE 'UTC')::text || '+00' AS "updatedAt"
         FROM competition.tournaments
         WHERE season_id = ${season.seasonId}
           AND tournament_id = ${tournamentId}
