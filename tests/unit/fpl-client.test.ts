@@ -171,6 +171,35 @@ const picksItems = [
   { element: 1, position: 1, multiplier: 1, is_captain: false, is_vice_captain: false },
 ];
 
+describe('FPL entry transfer history', () => {
+  const transfer = {
+    entry: 123,
+    event: 1,
+    element_in: 1,
+    element_out: 2,
+    element_in_cost: 55,
+    element_out_cost: 50,
+    time: '2026-08-10T12:00:00Z',
+  };
+
+  test('accepts empty and multi-event histories for the requested entry', async () => {
+    for (const history of [[], [transfer, { ...transfer, event: 2 }]]) {
+      globalThis.fetch = mock(async () => Response.json(history)) as unknown as typeof fetch;
+      await expect(fplClient.getEntryTransfers(123)).resolves.toEqual(history);
+    }
+  });
+
+  test('rejects the whole history for a foreign or malformed entry, including mixed batches', async () => {
+    const foreign = { ...transfer, entry: 456, event: 2 };
+    for (const history of [[foreign], [transfer, foreign], [{ ...transfer, entry: '123' }]]) {
+      globalThis.fetch = mock(async () => Response.json(history)) as unknown as typeof fetch;
+      await expect(fplClient.getEntryTransfers(123)).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+      });
+    }
+  });
+});
+
 describe('FPL entry cup client', () => {
   test('returns null when an entry has no cup data', async () => {
     globalThis.fetch = mock(

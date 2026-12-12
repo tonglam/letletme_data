@@ -9,7 +9,10 @@ import { databaseSingleton, databaseTransactionStorage, getDb } from '../../src/
 import { syncEntryInfo, type EntryInfoClient } from '../../src/services/entry-info.service';
 import { acquireMutationScopes, withMutationScopes } from '../../src/utils/mutation-scopes';
 import { recordedEntrySummary } from '../fixtures/entry-info.fixtures';
-import { withEntrySeasonSyncTransaction } from '../../src/repositories/entry-event-transfers';
+import {
+  entryEventTransfersRepository,
+  withEntrySeasonSyncTransaction,
+} from '../../src/repositories/entry-event-transfers';
 import { fplClient } from '../../src/clients/fpl';
 import { syncEntryEventResults, syncEntryEventTransfers } from '../../src/services/entries.service';
 import { createEntryEventResultsRepository } from '../../src/repositories/entry-event-results';
@@ -94,6 +97,111 @@ test('a rejected older rich result cannot enter picks publication', async () => 
     await db`DELETE FROM ops.mutation_scopes WHERE scope_key='entry-event-results:event:1'`;
   }
 }, 15000);
+
+const transfer = {
+  entry: ids[0]!,
+  event: 1,
+  element_in: 1,
+  element_out: 2,
+  element_in_cost: 55,
+  element_out_cost: 50,
+  time: '2091-08-10T12:00:00Z',
+};
+
+test('mixed transfer history cannot replace the last accepted entry or advance its checkpoint', async () => {
+  const entryId = transfer.entry;
+  await syncEntryInfo(season, entryId, client('original'), 0);
+  const provider = spyOn(globalThis, 'fetch')
+    .mockResolvedValueOnce(Response.json([transfer]))
+    .mockResolvedValueOnce(
+      Response.json([
+        transfer,
+        {
+          ...transfer,
+          entry: ids[1],
+          element_in: 2,
+          element_out: 1,
+        },
+      ]),
+    );
+  const sync = () => syncEntryEventTransfers(season, entryId, 1, { pointsByElement: new Map() });
+  const history =
+    () => db`SELECT e.transfers_source_checked_at::text, e.transfers_synced_through_event_id,
+      t.transfer_id, t.element_in_id, t.element_out_id
+    FROM competition.entries e JOIN competition.entry_event_transfers t USING (season_id, entry_id)
+    WHERE e.season_id=${season.seasonId} AND e.entry_id=${entryId}`;
+  try {
+    await sync();
+    const before = await history();
+    expect(before).toHaveLength(1);
+    await expect(sync()).rejects.toMatchObject({ code: 'VALIDATION_ERROR' });
+    expect(await history()).toEqual(before);
+  } finally {
+    provider.mockRestore();
+    await db`DELETE FROM ops.mutation_scopes WHERE scope_key='entry-event-transfers:event:1'`;
+  }
+});
+
+test('transfer replacements preserve microsecond ordering, history and checkpoint on replay', async () => {
+  const entryId = transfer.entry;
+  await syncEntryInfo(season, entryId, client('original'), 0);
+  const replace = (sourceCheckedAt: string, transfers: (typeof transfer)[]) =>
+    entryEventTransfersRepository.replaceForEvent(season, entryId, 1, transfers, undefined, {
+      sourceCheckedAt,
+    });
+  const earlier = '2091-08-10T12:01:00.123200Z';
+  const later = '2091-08-10T12:01:00.123800Z';
+  expect(await replace(earlier, [])).toBe(true);
+  expect(
+    await entryEventTransfersRepository.findEntryIdsNeedingSourceRefresh(
+      season,
+      [entryId],
+      earlier,
+    ),
+  ).toEqual([]);
+  expect(
+    await entryEventTransfersRepository.findEntryIdsNeedingSourceRefresh(season, [entryId], later),
+  ).toEqual([entryId]);
+  expect(await replace(later, [transfer])).toBe(true);
+  expect(await replace(earlier, [])).toBe(false);
+  expect(await replace(later, [])).toBe(false);
+  await expect(replace('2091-08-10T12:01:01Z', [transfer, transfer])).rejects.toThrow();
+  const [saved] = await db`SELECT to_char(e.transfers_source_checked_at AT TIME ZONE 'UTC',
+    'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS exact,
+    e.transfers_synced_through_event_id AS through, t.element_in_id
+    FROM competition.entries e JOIN competition.entry_event_transfers t USING (season_id, entry_id)
+    WHERE e.season_id=${season.seasonId} AND e.entry_id=${entryId}`;
+  expect(saved).toMatchObject({ exact: later, through: 1, element_in_id: 1 });
+  expect(
+    await entryEventTransfersRepository.findEntryIdsNeedingSourceRefresh(season, [entryId], later),
+  ).toEqual([]);
+});
+
+test('a newer transfer observation must cover the requested event to satisfy a late writer', async () => {
+  const entryId = ids[0]!;
+  await syncEntryInfo(season, entryId, client('original'), 0);
+  const provider = spyOn(fplClient, 'getEntryTransfers').mockImplementation(async () => {
+    await entryEventTransfersRepository.replaceForEvent(season, entryId, 1, [], undefined, {
+      checkpointThroughEventId: 0,
+      sourceCheckedAt: '2091-08-10T12:01:00.123800Z',
+    });
+    return [];
+  });
+  const sync = () => syncEntryEventTransfers(season, entryId, 1, { pointsByElement: new Map() });
+  try {
+    await expect(sync()).rejects.toMatchObject({ code: 'DATA_SYNC_INCOMPLETE' });
+    expect(
+      await entryEventTransfersRepository.findEntryIdsNeedingSync(season, [entryId], 1),
+    ).toEqual([entryId]);
+    await entryEventTransfersRepository.replaceForEvent(season, entryId, 1, [], undefined, {
+      sourceCheckedAt: '2091-08-10T12:01:01.123800Z',
+    });
+    await expect(sync()).resolves.toEqual({ entryId, eventId: 1 });
+  } finally {
+    provider.mockRestore();
+    await db`DELETE FROM ops.mutation_scopes WHERE scope_key='entry-event-transfers:event:1'`;
+  }
+});
 
 test('transfer fetch is unlocked but its canonical commit waits for the Trends publication scope', async () => {
   await syncEntryInfo(season, ids[0]!, client('original'), 0);
@@ -235,15 +343,17 @@ beforeAll(async () => {
   await db`INSERT INTO fpl.events (season_id,event_id,name) VALUES (2091,1,'Test GW1')`;
   await db`INSERT INTO fpl.teams (season_id,team_id,code,name,short_name) VALUES (2091,1,1,'Test team','TST')`;
   await db`INSERT INTO fpl.players (season_id,element_id,code,element_type,team_id,web_name)
-    VALUES (2091,1,1,1,1,'Test captain')`;
+    VALUES (2091,1,1,1,1,'Test captain'), (2091,2,2,2,1,'Test transfer')`;
 });
 beforeEach(async () => {
+  await db`DELETE FROM competition.entry_event_transfers WHERE season_id=2091`;
   await db`DELETE FROM competition.entry_event_results WHERE season_id=2091`;
   await db`DELETE FROM competition.entry_leagues WHERE season_id = 2091`;
   await db`DELETE FROM competition.entries WHERE season_id = 2091`;
   await db`DELETE FROM ops.mutation_scopes WHERE scope_key LIKE 'entry-core:2091:%'`;
 });
 afterAll(async () => {
+  await db`DELETE FROM competition.entry_event_transfers WHERE season_id=2091`;
   await db`DELETE FROM competition.entry_event_results WHERE season_id=2091`;
   await db`DELETE FROM competition.entry_leagues WHERE season_id = 2091`;
   await db`DELETE FROM competition.entries WHERE season_id = 2091`;
