@@ -23,6 +23,7 @@ import {
 } from '../../src/services/entries.service';
 import { requiredLiveLeagueFinalCheckpointScopesV2 } from '../../src/services/live-league-checkpoint-v2.service';
 import {
+  LIVE_FINAL_RETENTION_THRESHOLD_MS,
   LiveFinalRetentionIncompleteError,
   finalMatchPairRetentionRecoveryPlan,
   finalPublicationConflict,
@@ -32,6 +33,7 @@ import {
 } from '../../src/services/live-final-retention.service';
 import {
   effectiveLiveFinalRetentionTtl,
+  LIVE_FINAL_RETENTION_CADENCE_MS,
   LIVE_FINAL_RETENTION_CRITICAL_TTL_MS,
   LIVE_FINAL_RETENTION_EVIDENCE_SCHEMA_VERSION,
   LIVE_FINAL_RETENTION_LEASE_MS,
@@ -570,6 +572,19 @@ describe('Live final retention active-season policy', () => {
         now: new Date('2026-09-05T12:59:59.000Z'),
       }),
     ).toEqual(gw1);
+  });
+
+  test('the shortest skipped lease stays above warning until the next scheduled pass', () => {
+    const observedAt = new Date('2026-12-13T00:17:00Z');
+    const now = new Date(observedAt.getTime() + LIVE_FINAL_RETENTION_CADENCE_MS);
+    expect(
+      effectiveLiveFinalRetentionTtl({
+        observedTtlMs: LIVE_FINAL_RETENTION_THRESHOLD_MS + 1,
+        observedAt,
+        now,
+      }),
+    ).toBe(LIVE_FINAL_RETENTION_RENEW_THRESHOLD_MS + 1);
+    expect(LIVE_FINAL_RETENTION_THRESHOLD_MS).toBeLessThan(LIVE_FINAL_RETENTION_LEASE_MS);
   });
 
   test('makes a newly finalized event due immediately and ages proof TTL conservatively', () => {
