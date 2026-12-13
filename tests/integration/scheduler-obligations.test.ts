@@ -2,6 +2,9 @@ import { assertIntegrationEnv } from './helpers/env-guard';
 
 assertIntegrationEnv();
 
+import { Queue } from 'bullmq';
+import { getQueueConnection } from '../../src/utils/queue';
+import { reconcileExpiredSchedulerEnqueueClaims } from '../../src/scheduler/scheduler-enqueue-recovery';
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 
 import { getDbClient } from '../../src/db/singleton';
@@ -104,7 +107,8 @@ async function cleanup(): Promise<void> {
   `;
   await sql`
     DELETE FROM ops.freshness_slo_windows
-    WHERE (slo_key = ${ACCEPTED_BACKOFF_SLO_KEY}
+    WHERE (slo_key = 'integration:live-picks-claim' AND scope_key = 'integration:event:10')
+       OR (slo_key = ${ACCEPTED_BACKOFF_SLO_KEY}
       AND scope_key = ${ACCEPTED_BACKOFF_SCOPE_KEY})
        OR (slo_key = 'integration:my-fpl-supersede' AND scope_key = ${MY_FPL_SUPERSEDE_SCOPE_KEY})
   `;
@@ -116,6 +120,86 @@ async function cleanup(): Promise<void> {
 
 beforeEach(cleanup);
 afterAll(cleanup);
+
+describe('live picks lane', () => {
+  const name = 'live-picks-refresh';
+  test('claims only the newest due probe per event and preserves in-flight work', async () => {
+    const sql = await getDbClient();
+    await sql`INSERT INTO ops.scheduler_obligations
+        (obligation_id,job_name,scope_key,period_key,cadence,timezone,status,source,due_at,evidence)
+        VALUES
+        (${OBLIGATION_ID}::uuid,${name},'integration:event:10','older','probe','UTC','failed','reconcile',now()-interval '1 minute','{"scheduledDueAtMs":1000}'),
+        (${NEWER_OBLIGATION_ID}::uuid,${name},'integration:event:10','latest','probe','UTC','pending','reconcile',now()-interval '2 minutes','{"scheduledDueAtMs":2000}'),
+        (${SECOND_CURRENT_OBLIGATION_ID}::uuid,${name},'integration:event:11','other','probe','UTC','pending','reconcile',now()-interval '3 minutes','{"scheduledDueAtMs":3000}'),
+        (${IN_FLIGHT_OBLIGATION_ID}::uuid,${name},'integration:event:10','running','probe','UTC','running','reconcile',now()-interval '4 minutes','{"scheduledDueAtMs":500}')`;
+    const windowFor = (periodKey: string) =>
+      upsertFreshnessWindow({
+        sloKey: 'integration:live-picks-claim',
+        contractKey: 'live-picks',
+        scopeKey: 'integration:event:10',
+        periodKey,
+        eligibleAt: new Date(500),
+        dueAt: new Date(1500),
+        obligationDueAt: new Date(1000),
+        evidence: {},
+      });
+    const olderWindow = await windowFor('older');
+    const unrelated = await windowFor('unrelated');
+    await sql`UPDATE ops.scheduler_obligations SET evidence=evidence || jsonb_build_object('freshnessWindowId',${olderWindow}::bigint) WHERE obligation_id=${OBLIGATION_ID}::uuid`;
+    const claim = () =>
+      claimSchedulerObligations({
+        includedJobNames: [name],
+        inFlightConflictJobNames: [name],
+        laneKeys: ['queue:live-picks'],
+        limit: 1,
+      });
+    expect(await claim()).toHaveLength(0);
+    await sql`UPDATE ops.scheduler_obligations SET status='succeeded' WHERE obligation_id=${IN_FLIGHT_OBLIGATION_ID}::uuid`;
+    const results = await Promise.all([claim(), claim()]);
+    expect(results.flat().map((c) => c.obligation.obligationId)).toEqual([NEWER_OBLIGATION_ID]);
+    const windows =
+      await sql`SELECT status FROM ops.freshness_slo_windows WHERE window_id IN (${olderWindow},${unrelated}) ORDER BY period_key`;
+    expect(windows.map((r) => r.status)).toEqual(['NOT_APPLICABLE', 'PENDING']);
+    const rows =
+      await sql`SELECT period_key,status FROM ops.scheduler_obligations WHERE job_name=${name} ORDER BY period_key`;
+    expect(rows.map((r) => [r.period_key, r.status])).toEqual([
+      ['latest', 'enqueued'],
+      ['older', 'skipped'],
+      ['other', 'pending'],
+      ['running', 'succeeded'],
+    ]);
+  });
+
+  test('checks beyond 200 jobs and never retries over a delayed descendant', async () => {
+    const queueName = 'integration-live-picks-' + crypto.randomUUID();
+    const queue = new Queue(queueName, { connection: getQueueConnection() });
+    const sql = await getDbClient();
+    const fence = { obligationId: OBLIGATION_ID, obligationGeneration: 5 };
+    await sql`INSERT INTO ops.scheduler_obligations
+      (obligation_id,job_name,scope_key,period_key,cadence,timezone,status,source,due_at,generation,lease_owner,lease_expires_at,bull_job_id,evidence)
+      VALUES (${OBLIGATION_ID}::uuid,${name},'integration:event:10','probe','probe','UTC','running','reconcile',now(),5,'integration',now()-interval '1 hour','expired-root',jsonb_build_object('submittedQueueName',${queueName}::text))`;
+    const reconcile = () =>
+      reconcileExpiredSchedulerEnqueueClaims({
+        definitions: [{ name, queueName, recoveryCompletionMode: 'live-picks-finalizer' }],
+        dependencies: { renew: async () => true, fail: async () => true },
+      });
+    const jobs = await queue.addBulk(
+      Array.from({ length: 500 }, () => ({ name: 'other', data: {}, opts: { delay: 60000 } })),
+    );
+    const child = await queue.add('child', fence, { delay: 30000 });
+    try {
+      // The child is outside the retained page. Incomplete evidence must defer.
+      expect(await reconcile()).toMatchObject({ retained: 1, errors: 1, retried: 0 });
+      await jobs[0]!.remove();
+      expect(await reconcile()).toMatchObject({ retained: 1, errors: 0, retried: 0 });
+      await child.remove();
+      expect((await reconcile()).retried).toBe(1);
+    } finally {
+      await Promise.all([...jobs, child].map((job) => queue.remove(job.id!)));
+      await queue.close();
+    }
+  });
+});
 
 describe('scheduler recovery evidence', () => {
   test('manual retention certifies a failed row with null completion and excludes it from later targets', async () => {

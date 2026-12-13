@@ -11,6 +11,7 @@ import {
   completeSchedulerObligation,
   failSchedulerObligation,
 } from '../services/scheduler-obligation-lifecycle.service';
+import { BULL_COMPLETED_RETENTION, BULL_FAILED_RETENTION } from '../queues/retention';
 import { getQueueConnection } from '../utils/queue';
 import { logError, logInfo } from '../utils/logger';
 import type { ScheduledJobDefinition } from './job-registry';
@@ -151,19 +152,33 @@ async function inspectSchedulerQueueJobs(
     // A confirmed Bull id identifies only the scheduler root. Durable chains
     // carry the same generation into continuation/finalizer jobs, so always
     // take one bounded queue view as well as the direct root lookup.
-    const [fallbackJobs, fallbackJobCount] = await Promise.all([
-      queue.getJobs(RECOVERY_JOB_TYPES, 0, RECOVERY_FALLBACK_SCAN_LIMIT_PER_STATE - 1, false),
-      queue.getJobCountByTypes(...RECOVERY_JOB_TYPES),
+    // A full retained Live Picks history must not permanently hide a missing
+    // finalizer. BullMQ ranges are per state, not a single shared page.
+    const livePicks = candidates.every((candidate) => candidate.jobName === 'live-picks-refresh');
+    const limit = livePicks
+      ? Math.max(BULL_COMPLETED_RETENTION.count, BULL_FAILED_RETENTION.count)
+      : RECOVERY_FALLBACK_SCAN_LIMIT_PER_STATE;
+    const [fallbackJobs, counts] = await Promise.all([
+      queue.getJobs(RECOVERY_JOB_TYPES, 0, limit - 1, false),
+      queue.getJobCounts(...RECOVERY_JOB_TYPES),
     ]);
+    const sizes = Object.values(counts);
+    const total = sizes.reduce((sum, count) => sum + count, 0);
     const uniqueJobs = new Map<string, Job<Record<string, unknown>>>();
     for (const job of [...directJobs, ...fallbackJobs]) {
-      if (job.id !== undefined) uniqueJobs.set(String(job.id), job);
+      if (
+        job.id !== undefined &&
+        (!livePicks ||
+          candidates.some((candidate) => jobDataMatchesSchedulerObligation(job.data, candidate)))
+      ) {
+        uniqueJobs.set(String(job.id), job);
+      }
     }
     return {
       jobs: await snapshotSchedulerQueueJobs([...uniqueJobs.values()]),
-      // BullMQ applies the range per state. Prove the whole multi-state queue
-      // fits inside one page before treating a random-id job as absent.
-      missingEvidenceVerified: schedulerRecoveryFallbackViewComplete(fallbackJobCount),
+      missingEvidenceVerified: livePicks
+        ? sizes.every((count) => count <= limit) && fallbackJobs.length === total
+        : schedulerRecoveryFallbackViewComplete(total),
       directLookupMissingObligationIds: candidates
         .filter((candidate) =>
           schedulerRecoveryBullJobIds(candidate).every((jobId) => !foundDirectIds.has(jobId)),
@@ -528,6 +543,11 @@ export async function reconcileExpiredSchedulerEnqueueClaims(input: {
           continue;
         }
 
+        if (obligation.jobName === 'live-picks-refresh' && missingEvidenceUnverified) {
+          // Even a completed root cannot rule out a child beyond this page.
+          await deferUncertainCandidate(obligation, queueName, 'bounded-view-incomplete');
+          continue;
+        }
         if (decision === 'mark-succeeded') {
           if (!semanticCompletionJob) {
             if (missingEvidenceUnverified) {
