@@ -986,7 +986,7 @@ export async function supersedeSchedulerObligationsByDueAt(input: {
   scopeKey: string;
   beforeDueAt: Date;
   evidence?: Record<string, unknown>;
-  db?: DbHandle;
+  db?: DbOrTransaction;
 }): Promise<number> {
   const db = input.db ?? (await getDb());
   if (!Number.isFinite(input.beforeDueAt.getTime())) {
@@ -994,6 +994,7 @@ export async function supersedeSchedulerObligationsByDueAt(input: {
   }
   const beforeDueAt = input.beforeDueAt.toISOString();
   const immutableDueAt = immutableScheduledDueAtSql();
+  const livePicks = input.jobName === 'live-picks-refresh';
   const updated = await db
     .update(schedulerObligationsInOps)
     .set({
@@ -1014,11 +1015,27 @@ export async function supersedeSchedulerObligationsByDueAt(input: {
       and(
         eq(schedulerObligationsInOps.jobName, input.jobName),
         eq(schedulerObligationsInOps.scopeKey, input.scopeKey),
+        livePicks
+          ? and(
+              eq(schedulerObligationsInOps.source, 'reconcile'),
+              sql`NOT ${validSchedulerRecoveryEvidenceSql(
+                sql`${schedulerObligationsInOps.evidence}`,
+                {
+                  obligationId: sql`${schedulerObligationsInOps.obligationId}`,
+                  periodKey: sql`${schedulerObligationsInOps.periodKey}`,
+                  generation: sql`${schedulerObligationsInOps.generation}`,
+                },
+              )}`,
+            )
+          : undefined,
         sql`${immutableDueAt} < ${beforeDueAt}`,
         inArray(schedulerObligationsInOps.status, ['pending', 'failed']),
       ),
     )
-    .returning({ obligationId: schedulerObligationsInOps.obligationId });
+    .returning({
+      obligationId: schedulerObligationsInOps.obligationId,
+      evidence: livePicks ? schedulerObligationsInOps.evidence : sql`NULL`,
+    });
   const contract = contractForSchedulerJob(input.jobName);
   if (contract && contractHasFreshnessWindow(contract, input.jobName)) {
     await db
@@ -1040,7 +1057,12 @@ export async function supersedeSchedulerObligationsByDueAt(input: {
           eq(freshnessSloWindowsInOps.contractKey, contract.contractKey),
           eq(freshnessSloWindowsInOps.scopeKey, input.scopeKey),
           inArray(freshnessSloWindowsInOps.status, ['PENDING', 'INVALID']),
-          sql`${freshnessSloWindowsInOps.obligationDueAt} < ${beforeDueAt}::timestamptz`,
+          livePicks
+            ? inArray(
+                freshnessSloWindowsInOps.windowId,
+                updated.flatMap((row) => freshnessWindowIdsFromEvidence(row.evidence)),
+              )
+            : sql`${freshnessSloWindowsInOps.obligationDueAt} < ${beforeDueAt}::timestamptz`,
         ),
       );
   }
@@ -1753,22 +1775,39 @@ export async function claimSchedulerObligations(
     const dbNow = dateValue(clockRows[0]?.dbNow);
     if (!dbNow) throw new Error('Database clock is unavailable');
     const leaseExpiresAt = new Date(dbNow.getTime() + leaseMs);
+    const eligible = and(
+      lte(schedulerObligationsInOps.dueAt, dbNow),
+      inArray(schedulerObligationsInOps.status, ['pending', 'failed']),
+      sql`NOT ${currentHasValidRecovery}`,
+      sql`NOT ${currentHasNewerValidRecovery}`,
+      includedJobNames.length > 0
+        ? inArray(schedulerObligationsInOps.jobName, includedJobNames)
+        : undefined,
+      excludedJobNames.length > 0
+        ? notInArray(schedulerObligationsInOps.jobName, excludedJobNames)
+        : undefined,
+      latestAuthoritativeScope,
+    );
+    // Probe windows describe the latest desired coverage of one event. Pick
+    // its newest eligible probe, then keep oldest-first fairness across events.
+    const livePicks = includedJobNames.length === 1 && includedJobNames[0] === 'live-picks-refresh';
+    const table = schedulerObligationsInOps;
     const rows = await tx
       .select()
-      .from(schedulerObligationsInOps)
+      .from(table)
       .where(
         and(
-          lte(schedulerObligationsInOps.dueAt, dbNow),
-          inArray(schedulerObligationsInOps.status, ['pending', 'failed']),
-          sql`NOT ${currentHasValidRecovery}`,
-          sql`NOT ${currentHasNewerValidRecovery}`,
-          includedJobNames.length > 0
-            ? inArray(schedulerObligationsInOps.jobName, includedJobNames)
+          eligible,
+          livePicks
+            ? sql`(${table.source} <> 'reconcile' OR ${inArray(
+                table.obligationId,
+                tx
+                  .selectDistinctOn([table.scopeKey], { id: table.obligationId })
+                  .from(table)
+                  .where(and(eligible, eq(table.source, 'reconcile')))
+                  .orderBy(table.scopeKey, desc(currentDueAt), table.obligationId),
+              )})`
             : undefined,
-          excludedJobNames.length > 0
-            ? notInArray(schedulerObligationsInOps.jobName, excludedJobNames)
-            : undefined,
-          latestAuthoritativeScope,
         ),
       )
       // Keep the transactional claimant on the same immutable deadline used
@@ -1836,7 +1875,21 @@ export async function claimSchedulerObligations(
         })
         .where(eq(schedulerObligationsInOps.obligationId, row.obligationId))
         .returning();
-      if (updated[0]) claimed.push({ obligation: mapRow(updated[0]), owner });
+      if (!updated[0]) continue;
+      const obligation = mapRow(updated[0]);
+      if (livePicks && row.source === 'reconcile') {
+        await supersedeSchedulerObligationsByDueAt({
+          jobName: row.jobName,
+          scopeKey: row.scopeKey,
+          beforeDueAt: immutableScheduledDueAt(
+            row.dueAt,
+            String(obligation.evidence.scheduledDueAtMs),
+          ),
+          evidence: { supersededByPeriodKey: row.periodKey },
+          db: tx,
+        });
+      }
+      claimed.push({ obligation, owner });
     }
     return claimed;
   });
