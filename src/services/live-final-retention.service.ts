@@ -98,7 +98,9 @@ import {
 } from '../domain/live-final-retention-policy';
 
 export const LIVE_FINAL_RETENTION_INTERVAL_MS = LIVE_FINAL_RETENTION_CADENCE_MS;
-export const LIVE_FINAL_RETENTION_THRESHOLD_MS = LIVE_FINAL_RETENTION_RENEW_THRESHOLD_MS;
+// Renew before a skipped lease can cross the warning floor between daily checks.
+export const LIVE_FINAL_RETENTION_THRESHOLD_MS =
+  LIVE_FINAL_RETENTION_RENEW_THRESHOLD_MS + LIVE_FINAL_RETENTION_CADENCE_MS;
 export const LIVE_FINAL_RETENTION_TTL_MS = LIVE_FINAL_RETENTION_LEASE_MS;
 export const LIVE_FINAL_RETENTION_ENTRY_PAGE_SIZE = 250;
 export const LIVE_FINAL_RETENTION_ENTRY_CONCURRENCY = 2;
@@ -1472,7 +1474,7 @@ export async function runLiveFinalRetentionV2(
     requiredArtifacts > 0 &&
     failed === 0 &&
     minRemainingTtlMs !== null &&
-    minRemainingTtlMs > LIVE_FINAL_RETENTION_THRESHOLD_MS;
+    minRemainingTtlMs > LIVE_FINAL_RETENTION_RENEW_THRESHOLD_MS;
   const result: LiveFinalRetentionResult = {
     schemaVersion: LIVE_FINAL_RETENTION_EVIDENCE_SCHEMA_VERSION,
     policyVersion: LIVE_FINAL_RETENTION_POLICY_VERSION,
