@@ -437,35 +437,35 @@ export const createEntryEventTransfersRepository = (dbInstance?: DbOrTransaction
             elementInPlayed: options?.elementInPlayed,
             defaultPoints: options?.defaultPoints ?? null,
           });
-          const changed = !transferRowsMatch(existing, rows);
-          if (changed) {
-            await tx.delete(entryEventTransfersInCompetition).where(transferScope);
-            if (rows.length > 0) {
-              await tx.insert(entryEventTransfersInCompetition).values(rows);
+          // The provider supplies the full history. A correction or removal may
+          // affect any gameweek, but keep untouched weeks and their row IDs.
+          const previous = Map.groupBy(existing, (row) => row.eventId);
+          const incoming = Map.groupBy(rows, (row) => row.eventId);
+          const changed = new Set([...previous.keys(), ...incoming.keys()]);
+          for (const week of changed) {
+            if (transferRowsMatch(previous.get(week) ?? [], incoming.get(week) ?? [])) {
+              changed.delete(week);
+            }
+          }
+          if (changed.size > 0) {
+            const changedScope = and(
+              transferScope,
+              inArray(entryEventTransfersInCompetition.eventId, [...changed]),
+            );
+            if ([...changed].some((week) => previous.has(week))) {
+              await tx.delete(entryEventTransfersInCompetition).where(changedScope);
+            }
+            const replacement = rows.filter((row) => changed.has(row.eventId));
+            if (replacement.length > 0) {
+              await tx.insert(entryEventTransfersInCompetition).values(replacement);
             }
 
             const persisted = await tx
-              .select({
-                eventId: entryEventTransfersInCompetition.eventId,
-                elementInId: entryEventTransfersInCompetition.elementInId,
-                elementOutId: entryEventTransfersInCompetition.elementOutId,
-                transferTime: entryEventTransfersInCompetition.transferTime,
-              })
+              .select()
               .from(entryEventTransfersInCompetition)
-              .where(transferScope);
-            const expected = new Set(
-              rows.map((row) =>
-                transferSignature({
-                  eventId: row.eventId,
-                  elementInId: row.elementInId ?? null,
-                  elementOutId: row.elementOutId ?? null,
-                  transferTime: row.transferTime as Date,
-                }),
-              ),
-            );
-            const actual = new Set(persisted.map(transferSignature));
-            if (actual.size !== expected.size || [...expected].some((key) => !actual.has(key))) {
-              throw new Error('Full transfer history failed canonical replacement verification');
+              .where(changedScope);
+            if (!transferRowsMatch(persisted.map(mapTransfer), replacement)) {
+              throw new Error('Transfer history failed canonical replacement verification');
             }
           }
 
