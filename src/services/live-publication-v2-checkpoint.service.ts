@@ -1713,7 +1713,6 @@ export async function checkpointLivePublicationV2(
             publicationId: publication.publicationId,
             generation: publication.generation,
             eventLiveSha256: publication.items.eventLive.sha256,
-            forceIdentity: publication.state === 'FINALIZED',
           },
         },
       );
