@@ -18,8 +18,6 @@ export type EventLiveCheckpointBinding = Readonly<{
   publicationId: string;
   generation: number;
   eventLiveSha256: string;
-  /** Rebind rows when the terminal FINALIZED publication has the same payload. */
-  forceIdentity?: boolean;
 }>;
 
 /**
@@ -164,12 +162,9 @@ export const createEventLiveRepository = (dbInstance?: DbOrTransaction) => {
         }));
 
         const db = await getDbInstance();
-        // Live polling frequently returns the same player values.  The payload
-        // hash is stable across identical publications, so a new non-terminal
-        // checkpoint does not rewrite every row.  A terminal checkpoint may
-        // force the exact FINALIZED publication identity onto the rows even
-        // when its payload is unchanged.
-        const payloadChanged = sql`
+        // Recent gameweeks require the exact checkpoint ID, generation and
+        // payload hash even before finalization. Exact replays remain no-ops.
+        const projectionChanged = sql`
           ROW(
             ${playerGameweekStatsInFpl.minutes},
             ${playerGameweekStatsInFpl.goalsScored},
@@ -217,7 +212,7 @@ export const createEventLiveRepository = (dbInstance?: DbOrTransaction) => {
             excluded.total_points,
             excluded.publication_event_live_sha256
           )
-          OR (${options.checkpoint?.forceIdentity === true ? sql`TRUE` : sql`FALSE`}
+          OR (${options.checkpoint ? sql`TRUE` : sql`FALSE`}
             AND ROW(
               ${playerGameweekStatsInFpl.publicationId},
               ${playerGameweekStatsInFpl.publicationGeneration}
@@ -259,7 +254,7 @@ export const createEventLiveRepository = (dbInstance?: DbOrTransaction) => {
               publicationEventLiveSha256: sql`excluded.publication_event_live_sha256`,
               updatedAt: sql`NOW()`,
             },
-            where: payloadChanged,
+            where: projectionChanged,
           })
           .returning();
 
