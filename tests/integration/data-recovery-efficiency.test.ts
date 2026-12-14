@@ -60,7 +60,7 @@ beforeAll(async () => {
 });
 afterAll(cleanup);
 
-test('identical terminal replays do not write rows; first identity and changed facts do', async () => {
+test('binds live and final generations even for unchanged facts and skips exact replays', async () => {
   const db = await getDb();
   const sql = await getDbClient();
   const repo = createEventLiveRepository(db);
@@ -71,11 +71,26 @@ test('identical terminal replays do not write rows; first identity and changed f
     eventLiveSha256: 'a'.repeat(64),
   };
   expect(await repo.upsertBatch(season, [row], { checkpoint })).toHaveLength(1);
+  const live = { ...checkpoint, publicationId: 'recovery-live', generation: 2 };
+  expect(await repo.upsertBatch(season, [row], { checkpoint: live })).toHaveLength(1);
+  const readBinding = async () => {
+    const [binding] =
+      await sql`SELECT publication_id, publication_generation::int, publication_event_live_sha256, xmin::text
+        FROM fpl.player_gameweek_stats WHERE season_id=${season.seasonId} AND event_id=1 AND element_id=1`;
+    return binding;
+  };
+  const binding = await readBinding();
+  expect(binding).toMatchObject({
+    publication_id: live.publicationId,
+    publication_generation: live.generation,
+    publication_event_live_sha256: live.eventLiveSha256,
+  });
+  expect(await repo.upsertBatch(season, [row], { checkpoint: live })).toHaveLength(0);
+  expect(await readBinding()).toEqual(binding);
   const finalCheckpoint = {
     ...checkpoint,
     publicationId: 'recovery-final',
-    generation: 2,
-    forceIdentity: true,
+    generation: 3,
   };
   expect(await repo.upsertBatch(season, [row], { checkpoint: finalCheckpoint })).toHaveLength(1);
   const [before] =
