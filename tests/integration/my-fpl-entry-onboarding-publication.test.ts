@@ -1774,3 +1774,34 @@ test('publishes historical reviews that cross a PostgreSQL cursor batch', async 
     await sql`DELETE FROM fpl.events WHERE season_id = ${SEASON.seasonId} AND event_id = ${eventId}`;
   }
 });
+
+test('checks each FINAL source at the exact PostgreSQL microsecond before publishing', async () => {
+  await cleanup();
+  await seedBase();
+  await seedEntry(ENTRY_IDS[0], true);
+  const sql = await getDbClient();
+  const fence = CAPTURE_NOW.toISOString().replace('Z', '001Z');
+  await sql`UPDATE fpl.events SET finished=true, data_checked=true, data_checked_at=${fence}::timestamptz
+    WHERE season_id=${SEASON.seasonId} AND event_id=${EVENT_ID}`;
+  const capture = () =>
+    captureMyFplSnapshot(SEASON, EVENT_ID, 'FINAL', {
+      snapshotDate: SNAPSHOT_DATE,
+      now: CAPTURE_NOW,
+      actor: 'integration-test',
+      reason: 'exact FINAL fence',
+      idempotencyKey: 'my-fpl-exact-final',
+    });
+  await expect(capture()).rejects.toThrow('final result is older');
+  await sql`UPDATE competition.entry_event_results SET rich_synced_at=${fence}::timestamptz
+    WHERE season_id=${SEASON.seasonId} AND event_id=${EVENT_ID}`;
+  await expect(capture()).rejects.toThrow('final transfer checkpoint');
+  await sql`UPDATE competition.entries SET transfers_source_checked_at=${fence}::timestamptz
+    WHERE season_id=${SEASON.seasonId} AND entry_id=${ENTRY_IDS[0]}`;
+  await sql`UPDATE fpl.player_gameweek_stats SET updated_at=${CAPTURE_NOW.toISOString()}::timestamptz
+    WHERE season_id=${SEASON.seasonId} AND event_id=${EVENT_ID}`;
+  await expect(capture()).rejects.toThrow('final player stats are older');
+  await sql`UPDATE fpl.player_gameweek_stats SET updated_at=${fence}::timestamptz
+    WHERE season_id=${SEASON.seasonId} AND event_id=${EVENT_ID}`;
+  expect((await capture()).status).toBe('published');
+  expect((await capture()).status).toBe('noop');
+});
