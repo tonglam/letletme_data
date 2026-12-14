@@ -643,7 +643,7 @@ export async function reserveSchedulerObligation(input: {
           and(
             eq(schedulerObligationsInOps.obligationId, row.obligationId),
             inArray(schedulerObligationsInOps.status, ['pending', 'failed']),
-            sql`${persistedObservedAt} IS NULL OR ${persistedObservedAt} <= to_timestamp(${incomingObservedAtMs}::double precision / 1000)`,
+            sql`(${persistedObservedAt} IS NULL OR ${persistedObservedAt} <= to_timestamp(${incomingObservedAtMs}::double precision / 1000))`,
           ),
         )
         .returning();
