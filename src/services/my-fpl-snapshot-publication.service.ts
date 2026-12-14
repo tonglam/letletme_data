@@ -834,7 +834,7 @@ type PickRow = {
   penalties_saved: number | null;
   bonus: number | null;
   bps: number | null;
-  stats_updated_at: Date | string | null;
+  stats_fresh: boolean;
   expected_goals: string | number | null;
   expected_assists: string | number | null;
   expected_goal_involvements: string | number | null;
@@ -879,7 +879,7 @@ type TournamentRow = {
   group_event_cost: number | null;
   group_event_net_points: number | null;
   group_event_rank: number | null;
-  group_updated_at: Date | string | null;
+  group_fresh: boolean;
   current_group_rank: number | null;
   entry_name: string | null;
   player_name: string | null;
@@ -925,20 +925,9 @@ type EventResult = {
   bank: number | null;
   rich_synced_at: Date | string | null;
   event_data_checked_at: Date | string | null;
+  result_fresh: boolean;
   input_revision: string | null;
   score_revision: string | null;
-};
-
-const isFinalFenceEventResult = (
-  row: Pick<EventResult, 'rich_synced_at' | 'event_data_checked_at'>,
-): boolean => {
-  const richSyncedAt = row.rich_synced_at ? new Date(row.rich_synced_at).getTime() : Number.NaN;
-  const dataCheckedAt = row.event_data_checked_at
-    ? new Date(row.event_data_checked_at).getTime()
-    : Number.NaN;
-  return (
-    Number.isFinite(richSyncedAt) && Number.isFinite(dataCheckedAt) && richSyncedAt >= dataCheckedAt
-  );
 };
 
 type EntrySource = {
@@ -954,6 +943,7 @@ type EntrySource = {
   total_transfers: number | null;
   transfers_synced_through_event_id: number | null;
   transfers_source_checked_at: Date | string | null;
+  transfers_fresh: boolean;
   past_seasons_checked_at: Date | string | null;
   past_seasons_count: number | null;
 };
@@ -1783,6 +1773,7 @@ const projectedResult = (
     // carried separately by the My FPL header.
     rich_synced_at: null,
     event_data_checked_at: null,
+    result_fresh: false,
     input_revision: score.inputRevision ?? null,
     score_revision: score.revision,
   };
@@ -1809,7 +1800,7 @@ const projectedScoreUsesCaptureInputs = (
     (row) =>
       row.entry_id === entryId && row.event_id >= firstScoringEvent && row.event_id < eventId,
   );
-  const fencedPreviousEntryResults = previousEntryResults.filter(isFinalFenceEventResult);
+  const fencedPreviousEntryResults = previousEntryResults.filter((row) => row.result_fresh);
   const previousTotal = fencedPreviousEntryResults.reduce(
     (sum, row) => sum + (row.event_net_points ?? 0),
     0,
@@ -2402,16 +2393,18 @@ export async function assessMyFplFinalizationReadiness(
   eventId: number,
 ): Promise<MyFplFinalizationReadiness> {
   const client = await getDbClient();
+  // Keep the exact PostgreSQL fence through readiness, queued refreshes and capture.
   const eventRows = await client<
-    { finished: boolean; data_checked: boolean; data_checked_at: Date | string | null }[]
+    { finished: boolean; data_checked: boolean; data_checked_at: string | null }[]
   >`
-    SELECT finished, data_checked, data_checked_at
+    SELECT finished, data_checked,
+           to_char(data_checked_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS data_checked_at
     FROM fpl.events
     WHERE season_id = ${season.seasonId} AND event_id = ${eventId}
     LIMIT 1
   `;
   const event = eventRows[0];
-  const dataCheckedAt = iso(event?.data_checked_at);
+  const dataCheckedAt = event?.data_checked_at ?? null;
   const reasonCodes: string[] = [];
   if (!event) reasonCodes.push('EVENT_MISSING');
   if (event && (!event.finished || !event.data_checked || !dataCheckedAt)) {
@@ -2466,9 +2459,9 @@ export async function assessMyFplFinalizationReadiness(
       bank: number | null;
       event_picks: unknown;
       automatic_substitutions: unknown;
-      rich_synced_at: Date | string | null;
+      result_fresh: boolean;
       transfers_synced_through_event_id: number | null;
-      transfers_source_checked_at: Date | string | null;
+      transfers_fresh: boolean;
       pick_count: number;
       distinct_elements: number;
       distinct_positions: number;
@@ -2501,9 +2494,9 @@ export async function assessMyFplFinalizationReadiness(
            result.bank,
            result.event_picks,
            result.automatic_substitutions,
-           result.rich_synced_at,
+           (result.rich_synced_at >= ${dataCheckedAt}::timestamptz) IS TRUE AS result_fresh,
            entry.transfers_synced_through_event_id,
-           entry.transfers_source_checked_at,
+           (entry.transfers_source_checked_at >= ${dataCheckedAt}::timestamptz) IS TRUE AS transfers_fresh,
            COALESCE(picks.pick_count, 0)::integer AS pick_count,
            COALESCE(picks.distinct_elements, 0)::integer AS distinct_elements,
            COALESCE(picks.distinct_positions, 0)::integer AS distinct_positions,
@@ -2628,16 +2621,9 @@ export async function assessMyFplFinalizationReadiness(
   const missingTransferEntryIds: number[] = [];
   let hasIncompleteEntryHistory = false;
   for (const row of entryRows) {
-    const richAt = row.rich_synced_at ? new Date(row.rich_synced_at).getTime() : Number.NaN;
-    const transferCheckedAt = row.transfers_source_checked_at
-      ? new Date(row.transfers_source_checked_at).getTime()
-      : Number.NaN;
-    const checkedAt = new Date(dataCheckedAt).getTime();
     const firstScoringEvent = Math.max(1, row.started_event ?? 1);
     const transferCheckpointComplete =
-      (row.transfers_synced_through_event_id ?? 0) >= eventId &&
-      Number.isFinite(transferCheckedAt) &&
-      transferCheckedAt >= checkedAt;
+      (row.transfers_synced_through_event_id ?? 0) >= eventId && row.transfers_fresh;
     if (!transferCheckpointComplete) missingTransferEntryIds.push(row.entry_id);
     const unrankedFirstEvent =
       firstScoringEvent === eventId &&
@@ -2672,8 +2658,7 @@ export async function assessMyFplFinalizationReadiness(
     const complete =
       row.source_result_id !== null &&
       ranksComplete &&
-      Number.isFinite(richAt) &&
-      richAt >= checkedAt &&
+      row.result_fresh &&
       transferCheckpointComplete &&
       row.pick_count === 15 &&
       row.distinct_elements === 15 &&
@@ -3630,7 +3615,8 @@ async function captureMyFplSnapshotOnce(
         deadline_time: Date | string | null;
       }[]
     >`
-      SELECT finished, data_checked, data_checked_at, deadline_time
+      SELECT finished, data_checked,
+           to_char(data_checked_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS data_checked_at, deadline_time
       FROM fpl.events
       WHERE season_id = ${season.seasonId} AND event_id = ${eventId}
       LIMIT 1
@@ -3745,6 +3731,7 @@ async function captureMyFplSnapshotOnce(
       SELECT entry_id, entry_name, player_name, region, started_event,
              overall_points, overall_rank, bank, team_value, total_transfers,
              transfers_synced_through_event_id, transfers_source_checked_at,
+             (transfers_source_checked_at >= ${event.data_checked_at}::timestamptz) IS TRUE AS transfers_fresh,
              past_seasons_checked_at,
              past_seasons_count
       FROM competition.entries
@@ -3818,6 +3805,7 @@ async function captureMyFplSnapshotOnce(
              result.event_picks,
              result.automatic_substitutions, result.team_value, result.bank, result.rich_synced_at,
              result_event.data_checked_at AS event_data_checked_at,
+             (result.rich_synced_at >= result_event.data_checked_at) IS TRUE AS result_fresh,
              NULL::text AS input_revision, NULL::text AS score_revision
       FROM competition.entry_event_results result
       JOIN fpl.events result_event
@@ -3855,9 +3843,6 @@ async function captureMyFplSnapshotOnce(
       (row) => row.entry_id,
     );
     if (kind === 'FINAL') {
-      const finalFreshAfter = event.data_checked_at
-        ? new Date(event.data_checked_at).getTime()
-        : Number.NaN;
       for (const entry of entries) {
         if (!isEntryEligibleForEvent({ startedEvent: entry.started_event, eventId })) continue;
         const current = currentResults.get(entry.entry_id);
@@ -3866,11 +3851,7 @@ async function captureMyFplSnapshotOnce(
             `Entry ${entry.entry_id} final result is missing for event ${eventId}`,
           );
         }
-        if (
-          !Number.isFinite(finalFreshAfter) ||
-          current.rich_synced_at === null ||
-          new Date(current.rich_synced_at).getTime() < finalFreshAfter
-        ) {
+        if (!current.result_fresh) {
           throw new MyFplSnapshotIncompleteError(
             `Entry ${entry.entry_id} final result is older than data_checked_at for event ${eventId}`,
           );
@@ -3885,8 +3866,7 @@ async function captureMyFplSnapshotOnce(
           !current.source_result_id ||
           !isNonNegativeSafeInteger(entry.transfers_synced_through_event_id) ||
           entry.transfers_synced_through_event_id < eventId ||
-          !entry.transfers_source_checked_at ||
-          new Date(entry.transfers_source_checked_at).getTime() < finalFreshAfter
+          !entry.transfers_fresh
         ) {
           throw new MyFplSnapshotIncompleteError(
             `Entry ${entry.entry_id} final transfer checkpoint is missing or older than data_checked_at for event ${eventId}`,
@@ -4023,7 +4003,7 @@ async function captureMyFplSnapshotOnce(
              stats.bonus,
              stats.bps, stats.expected_goals, stats.expected_assists,
              stats.expected_goal_involvements, stats.expected_goals_conceded,
-             stats.updated_at AS stats_updated_at,
+             (stats.updated_at >= ${event.data_checked_at}::timestamptz) IS TRUE AS stats_fresh,
              fixture.against_short_name, fixture.was_home, fixture.score,
              fixture.fixture_count
       FROM competition.entry_event_picks pick
@@ -4085,7 +4065,7 @@ async function captureMyFplSnapshotOnce(
              stats.bonus,
              stats.bps, stats.expected_goals, stats.expected_assists,
              stats.expected_goal_involvements, stats.expected_goals_conceded,
-             stats.updated_at AS stats_updated_at,
+             (stats.updated_at >= event.data_checked_at) IS TRUE AS stats_fresh,
              NULL::text AS against_short_name, NULL::text AS was_home,
              NULL::text AS score, 0::integer AS fixture_count
       FROM competition.entry_event_picks pick
@@ -4108,7 +4088,6 @@ async function captureMyFplSnapshotOnce(
       ORDER BY pick.entry_id, pick.event_id, pick.position
     `;
     if (kind === 'FINAL') {
-      const finalFenceAt = new Date(event.data_checked_at!).getTime();
       for (const current of currentResults.values()) {
         const finalPicks = overlayFinalResultPicks(
           current,
@@ -4119,14 +4098,7 @@ async function captureMyFplSnapshotOnce(
             `Entry ${current.entry_id} final result picks are incomplete or changed for event ${eventId}`,
           );
         }
-        if (
-          finalPicks.some(
-            (pick) =>
-              pick.total_points === null ||
-              pick.stats_updated_at === null ||
-              new Date(pick.stats_updated_at).getTime() < finalFenceAt,
-          )
-        ) {
+        if (finalPicks.some((pick) => pick.total_points === null || !pick.stats_fresh)) {
           throw new MyFplSnapshotIncompleteError(
             `Entry ${current.entry_id} final player stats are older than data_checked_at for event ${eventId}`,
           );
@@ -4640,18 +4612,7 @@ async function captureMyFplSnapshotOnce(
             `Entry ${entry.entry_id} review picks are incomplete for event ${result.event_id}`,
           );
         }
-        const historicalFenceAt = result.event_data_checked_at
-          ? new Date(result.event_data_checked_at).getTime()
-          : Number.NaN;
-        if (
-          !Number.isFinite(historicalFenceAt) ||
-          finalPicks.some(
-            (pick) =>
-              pick.total_points === null ||
-              pick.stats_updated_at === null ||
-              new Date(pick.stats_updated_at).getTime() < historicalFenceAt,
-          )
-        ) {
+        if (finalPicks.some((pick) => pick.total_points === null || !pick.stats_fresh)) {
           throw new MyFplSnapshotIncompleteError(
             `Entry ${entry.entry_id} historical player stats are older than data_checked_at for event ${result.event_id}`,
           );
@@ -4747,7 +4708,7 @@ async function captureMyFplSnapshotOnce(
                group_result.event_cost AS group_event_cost,
                group_result.event_net_points AS group_event_net_points,
                group_result.event_rank AS group_event_rank,
-               group_result.updated_at AS group_updated_at,
+               (group_result.updated_at >= ${event.data_checked_at}::timestamptz) IS TRUE AS group_fresh,
                captain.web_name AS captain_web_name,
                captain_team.short_name AS captain_team_short_name,
                result.captain_points, result.team_value, result.bank,
@@ -4861,7 +4822,6 @@ async function captureMyFplSnapshotOnce(
       tournamentRows.map((row) => [`${row.tournament_id}:${row.entry_id}`, row] as const),
     );
     if (kind === 'FINAL') {
-      const finalFenceAt = new Date(event.data_checked_at!).getTime();
       const canonicalGroupRows = await tx<
         { tournament_id: number; entry_id: number; group_id: number }[]
       >`
@@ -4913,16 +4873,12 @@ async function captureMyFplSnapshotOnce(
           const row = tournamentRowByMembership.get(key);
           const current = currentResults.get(membership.entry_id);
           const currentGroupRank = row?.current_group_rank;
-          const groupUpdatedAt = row?.group_updated_at
-            ? new Date(row.group_updated_at).getTime()
-            : Number.NaN;
           if (
             !row ||
             !current ||
             !Number.isSafeInteger(currentGroupRank) ||
             (currentGroupRank ?? 0) < 1 ||
-            !Number.isFinite(groupUpdatedAt) ||
-            groupUpdatedAt < finalFenceAt ||
+            !row.group_fresh ||
             row.group_event_points !== current.event_points ||
             row.group_event_cost !== current.event_transfers_cost ||
             row.group_event_net_points !== current.event_net_points ||

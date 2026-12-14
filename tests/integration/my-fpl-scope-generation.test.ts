@@ -5,7 +5,10 @@ assertIntegrationEnv();
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 
 import { getDbClient } from '../../src/db/singleton';
-import { verifyMyFplSnapshotScopeGeneration } from '../../src/services/my-fpl-snapshot-publication.service';
+import {
+  assessMyFplFinalizationReadiness,
+  verifyMyFplSnapshotScopeGeneration,
+} from '../../src/services/my-fpl-snapshot-publication.service';
 
 const SEASON_ID = 9395;
 const SEASON_CODE = '9395';
@@ -262,5 +265,23 @@ describe('My FPL scope-generation event fence', () => {
       verified_tournament_scope_generation: 0,
       tournament_dirty: true,
     });
+  });
+
+  test('rejects a transfer checkpoint one microsecond before the final fence', async () => {
+    await seed();
+    const sql = await getDbClient();
+    await sql`UPDATE fpl.events SET data_checked_at='2026-08-23T00:00:00.123456Z'
+      WHERE season_id=${SEASON_ID} AND event_id=${EVENT_ID}`;
+    await sql`UPDATE competition.entries SET transfers_synced_through_event_id=${EVENT_ID},
+      transfers_source_checked_at='2026-08-23T00:00:00.123455Z'
+      WHERE season_id=${SEASON_ID} AND entry_id=${ENTRY_ID}`;
+    const stale = await assessMyFplFinalizationReadiness(SEASON, EVENT_ID);
+    expect(stale.missingTransferEntryIds).toEqual([ENTRY_ID]);
+    expect(stale.dataCheckedAt).toBe('2026-08-23T00:00:00.123456Z');
+    await sql`UPDATE competition.entries SET transfers_source_checked_at='2026-08-23T08:00:00.123456+08:00'
+      WHERE season_id=${SEASON_ID} AND entry_id=${ENTRY_ID}`;
+    const exact = await assessMyFplFinalizationReadiness(SEASON, EVENT_ID);
+    expect(exact.missingTransferEntryIds).toEqual([]);
+    expect(exact.ready).toBe(false);
   });
 });
