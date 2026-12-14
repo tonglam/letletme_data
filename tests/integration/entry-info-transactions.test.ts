@@ -142,6 +142,39 @@ test('mixed transfer history cannot replace the last accepted entry or advance i
   }
 });
 
+test('transfer history only rewrites changed gameweeks and still accepts corrections and removals', async () => {
+  const entryId = transfer.entry;
+  await syncEntryInfo(season, entryId, client('original'), 0);
+  const current = { ...transfer, event: 2, time: '2091-08-17T12:00:00Z' };
+  const replace = (second: number, history: (typeof transfer)[], played?: boolean) =>
+    entryEventTransfersRepository.replaceForEvent(season, entryId, 2, history, undefined, {
+      sourceCheckedAt: new Date(Date.UTC(2091, 7, 17, 13, 0, second)),
+      elementInPlayed: played,
+    });
+  const read = () => db`SELECT transfer_id, event_id, element_in_cost, element_in_played,
+    xmin::text AS row_version FROM competition.entry_event_transfers
+    WHERE season_id=${season.seasonId} AND entry_id=${entryId} ORDER BY event_id`;
+  expect(await replace(1, [transfer])).toBe(true);
+  const [original] = await read();
+  expect(await replace(2, [current, transfer])).toBe(true);
+  expect((await read())[0]).toEqual(original);
+  expect(await replace(3, [transfer, current], false)).toBe(true);
+  const enriched = await read();
+  expect(enriched[0]).toEqual(original);
+  expect(enriched[1]!.element_in_played).toBe(false);
+  await expect(replace(4, [current, current])).rejects.toThrow();
+  expect(await read()).toEqual(enriched);
+  const corrected = { ...transfer, element_in_cost: 57 };
+  expect(await replace(4, [current, corrected])).toBe(true);
+  const revised = await read();
+  expect(revised[0]!.element_in_cost).toBe(57);
+  expect(revised[1]).toEqual(enriched[1]);
+  expect(await replace(5, [current])).toBe(true);
+  expect([...(await read())]).toEqual([revised[1]]);
+  expect(await replace(6, [])).toBe(true);
+  expect(await read()).toHaveLength(0);
+});
+
 test('transfer replacements preserve microsecond ordering, history and checkpoint on replay', async () => {
   const entryId = transfer.entry;
   await syncEntryInfo(season, entryId, client('original'), 0);
@@ -340,7 +373,7 @@ function client(
 beforeAll(async () => {
   await db`INSERT INTO fpl.seasons (season_id, season_code, display_name, start_year, end_year, lifecycle_state)
     VALUES (2091, '9192', '2091/92', 2091, 2092, 'reference_only')`;
-  await db`INSERT INTO fpl.events (season_id,event_id,name) VALUES (2091,1,'Test GW1')`;
+  await db`INSERT INTO fpl.events (season_id,event_id,name) VALUES (2091,1,'Test GW1'), (2091,2,'Test GW2')`;
   await db`INSERT INTO fpl.teams (season_id,team_id,code,name,short_name) VALUES (2091,1,1,'Test team','TST')`;
   await db`INSERT INTO fpl.players (season_id,element_id,code,element_type,team_id,web_name)
     VALUES (2091,1,1,1,1,'Test captain'), (2091,2,2,2,1,'Test transfer')`;
