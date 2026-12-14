@@ -262,6 +262,32 @@ describe('scheduler latest-wins lanes', () => {
     expect(await listLiveSnapshotRecoveryLanes({ limit: 1 })).toHaveLength(0);
   });
 
+  test('refreshes only the requested live decision and leaves other periods and seasons intact', async () => {
+    const sql = await getDbClient();
+    const now = Date.parse('2026-08-25T01:10:00.000Z');
+    const historical = await reserveHistoricalLive(now - 120_000, 'historical-completed');
+    const sibling = await reserveLive(now - 60_000, 'same-scope-pending');
+    const target = await reserveLive(now, 'live-refresh');
+    await sql`
+      UPDATE ops.scheduler_obligations
+      SET status = 'succeeded', completed_at = clock_timestamp()
+      WHERE obligation_id = ${historical.obligationId}::uuid
+    `;
+    const peers = () => sql`
+      SELECT obligation_id, status, evidence, updated_at::text
+      FROM ops.scheduler_obligations
+      WHERE obligation_id IN (${historical.obligationId}::uuid, ${sibling.obligationId}::uuid)
+      ORDER BY obligation_id
+    `;
+    const before = await peers();
+    expect(before).toHaveLength(2);
+
+    const refreshed = await reserveLive(now + 1_000, target.periodKey, target.dueAt);
+    expect(await peers()).toEqual(before);
+    expect(refreshed.obligationId).toBe(target.obligationId);
+    expect(refreshed.evidence.decisionObservedAtMs).toBe(now + 1_000);
+  });
+
   test('does not let a late same-period live decision overwrite the newer observation', async () => {
     const newest = await reserveLive(
       Date.parse('2026-08-25T01:10:00.000Z'),
