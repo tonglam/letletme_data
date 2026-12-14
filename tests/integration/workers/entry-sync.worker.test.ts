@@ -209,6 +209,45 @@ describe('Entry Sync Worker Integration Tests', () => {
         expect(current.checked).not.toBe(initial.checked);
         expect(await oldProfile.getState()).toBe('completed');
         expect(await oldTransfer.getState()).toBe('completed');
+
+        // A finalizer can enqueue stale observations after the previous Bull
+        // record was evicted. Recheck canonical facts before any provider I/O.
+        const bounded = {
+          eventId: 1,
+          entryIds: [id],
+          executionIntent: 'reconcile' as const,
+          freshAfter: '2026-01-01T00:00:00.000001Z',
+          deduplicationCadenceMs: 60000,
+        };
+        const finalProfile = () =>
+          enqueueEntryInfoSyncJob(season, 'reconcile', {
+            ...bounded,
+            deduplicationId: 'profile-observation',
+            queueKey: 'live-final-profile-test',
+          });
+        const finalTransfers = () =>
+          enqueueEntryTransfersSyncJob(season, 'catchup', {
+            ...bounded,
+            deduplicationId: 'transfer-observation',
+            queueKey: 'finalization-transfers-test',
+          });
+        for (const enqueue of [finalProfile, finalTransfers]) {
+          const retained = await run(enqueue);
+          await retained.remove();
+          const replay = await run(enqueue);
+          expect(replay.data.runId).not.toBe(retained.data.runId);
+          await replay.remove();
+        }
+        expect(summary).toHaveBeenCalledTimes(2);
+        expect(transfers).toHaveBeenCalledTimes(2);
+        expect((await read()).checked).toBe(current.checked);
+        await sql`UPDATE competition.entries SET profile_source_checked_at='2026-01-01T00:00:00Z',
+          transfers_source_checked_at='2026-01-01T00:00:00Z'
+          WHERE season_id=${season.seasonId} AND entry_id=${id}`;
+        await run(finalProfile);
+        await run(finalTransfers);
+        expect(summary).toHaveBeenCalledTimes(3);
+        expect(transfers).toHaveBeenCalledTimes(3);
       } finally {
         summary.mockRestore();
         history.mockRestore();
@@ -224,7 +263,7 @@ describe('Entry Sync Worker Integration Tests', () => {
             await tx`UPDATE fpl.seasons SET is_current=true WHERE season_id=${row.season_id}`;
         });
         for (const job of jobs) {
-          await job.remove();
+          if (await entrySyncQueue.getJob(job.id!)) await job.remove();
           if (job.data.runId) await clearQueueRunJobs(job.data.runId);
         }
       }

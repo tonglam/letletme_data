@@ -1,3 +1,4 @@
+import { isFreshnessBoundaryNewer } from '../domain/freshness';
 import {
   readEntryLiveInputsV2,
   readLivePublicationV2,
@@ -189,7 +190,11 @@ export function isTimestampAtOrAfter(
   if (value === null || boundary === null) return false;
   const valueTime = value instanceof Date ? value.getTime() : Date.parse(value);
   const boundaryTime = boundary instanceof Date ? boundary.getTime() : Date.parse(boundary);
-  return Number.isFinite(valueTime) && Number.isFinite(boundaryTime) && valueTime >= boundaryTime;
+  return (
+    Number.isFinite(valueTime) &&
+    Number.isFinite(boundaryTime) &&
+    !isFreshnessBoundaryNewer(value, boundary)
+  );
 }
 
 async function enqueueFinalizationProfileRefresh(
@@ -197,6 +202,7 @@ async function enqueueFinalizationProfileRefresh(
   eventId: number,
   tournamentId: number,
   entryIds: readonly number[],
+  finalizationAt: Date | string,
   options: Readonly<{ propagateInfrastructureFailure?: boolean }> = {},
 ): Promise<void> {
   const uniqueEntryIds = [...new Set(entryIds)].sort((left, right) => left - right);
@@ -205,6 +211,8 @@ async function enqueueFinalizationProfileRefresh(
   try {
     await enqueueEntryInfoSyncJob(season, 'reconcile', {
       entryIds: uniqueEntryIds,
+      executionIntent: 'reconcile',
+      freshAfter: finalizationAt instanceof Date ? finalizationAt.toISOString() : finalizationAt,
       eventId,
       queueKey: `live-final-profile-${season.seasonCode}-${eventId}`,
       deduplicationId: `live-final-profile-${season.seasonCode}-${eventId}-${entrySetRevision}`,
@@ -256,8 +264,8 @@ async function findClassicRosters(
       NULLIF(entry.last_overall_rank, 0) AS "lastOverallRank",
       entry.last_team_value AS "lastTeamValue",
       entry.last_bank AS "lastBank",
-      entry.profile_source_checked_at AS "profileSourceCheckedAt",
-      event.data_checked_at AS "finalizationAt"
+      to_char(entry.profile_source_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "profileSourceCheckedAt",
+      to_char(event.data_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "finalizationAt"
     FROM competition.tournaments AS tournament
     INNER JOIN fpl.events AS event
       ON event.season_id = tournament.season_id
@@ -573,6 +581,7 @@ async function publishClassicRoster(
       eventId,
       roster.tournamentId,
       entriesNeedingProfileRefresh,
+      finalizationAt,
     );
   }
   const content = buildClassicPublicationContentV2(eventId, global.publication, roster, inputs);
@@ -1390,18 +1399,18 @@ async function findOfficialH2HMatches(
       battle.home_entry_id AS "homeEntryId",
       home_entry.entry_name AS "homeEntryName",
       home_entry.player_name AS "homePlayerName",
-      home_entry.profile_source_checked_at AS "homeProfileSourceCheckedAt",
+      to_char(home_entry.profile_source_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "homeProfileSourceCheckedAt",
       battle.home_net_points AS "homeNetPoints",
       battle.home_is_average AS "homeIsAverage",
       event.average_entry_score AS "averageEntryScore",
       battle.away_entry_id AS "awayEntryId",
       away_entry.entry_name AS "awayEntryName",
       away_entry.player_name AS "awayPlayerName",
-      away_entry.profile_source_checked_at AS "awayProfileSourceCheckedAt",
+      to_char(away_entry.profile_source_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "awayProfileSourceCheckedAt",
       battle.away_net_points AS "awayNetPoints",
       battle.away_is_average AS "awayIsAverage",
-      battle.source_checked_at AS "sourceCheckedAt",
-      event.data_checked_at AS "finalizationAt"
+      to_char(battle.source_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "sourceCheckedAt",
+      to_char(event.data_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "finalizationAt"
     FROM competition.tournament_battle_group_results AS battle
     INNER JOIN fpl.events AS event
       ON event.season_id = battle.season_id
@@ -1430,18 +1439,18 @@ async function findOfficialH2HMatches(
       knockout.home_entry_id AS "homeEntryId",
       home_entry.entry_name AS "homeEntryName",
       home_entry.player_name AS "homePlayerName",
-      home_entry.profile_source_checked_at AS "homeProfileSourceCheckedAt",
+      to_char(home_entry.profile_source_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "homeProfileSourceCheckedAt",
       knockout.home_net_points AS "homeNetPoints",
       false AS "homeIsAverage",
       event.average_entry_score AS "averageEntryScore",
       knockout.away_entry_id AS "awayEntryId",
       away_entry.entry_name AS "awayEntryName",
       away_entry.player_name AS "awayPlayerName",
-      away_entry.profile_source_checked_at AS "awayProfileSourceCheckedAt",
+      to_char(away_entry.profile_source_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "awayProfileSourceCheckedAt",
       knockout.away_net_points AS "awayNetPoints",
       false AS "awayIsAverage",
-      knockout.source_checked_at AS "sourceCheckedAt",
-      event.data_checked_at AS "finalizationAt"
+      to_char(knockout.source_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "sourceCheckedAt",
+      to_char(event.data_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "finalizationAt"
     FROM competition.tournament_knockout_results AS knockout
     INNER JOIN fpl.events AS event
       ON event.season_id = knockout.season_id
@@ -1631,8 +1640,8 @@ async function findOfficialH2HStandings(
       coverage."completeMatchCount",
       coverage."completeMissingSourceCount",
       coverage."oldestCompleteSourceCheckedAt",
-      coverage."currentEventOldestCompleteSourceCheckedAt",
-      event.data_checked_at AS "finalizationAt"
+      to_char(coverage."currentEventOldestCompleteSourceCheckedAt" AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "currentEventOldestCompleteSourceCheckedAt",
+      to_char(event.data_checked_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS "finalizationAt"
     FROM ranked
     CROSS JOIN coverage
     INNER JOIN fpl.events AS event
@@ -2419,6 +2428,7 @@ export async function syncLiveH2HLeaguePublicationsV2(
               eventId,
               tournamentId,
               entriesNeedingProfileRefresh,
+              finalizationAt,
               { propagateInfrastructureFailure },
             );
             if (propagateInfrastructureFailure && entriesNeedingProfileRefresh.length > 0) {

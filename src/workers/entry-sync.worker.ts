@@ -777,6 +777,12 @@ export function createEntrySyncWorker(
         attemptContext.targetEventId = targetEventId;
       }
       const runMutation = async (): Promise<EntrySyncMutationResult> => {
+        // Only explicit, bounded FINAL reconciliations may reuse a first-attempt
+        // observation. Ordinary explicit repairs must still fetch from source.
+        const finalRefreshAfter =
+          job.data?.executionIntent === 'reconcile' && job.data.deduplicationId
+            ? job.data.freshAfter
+            : undefined;
         switch (job.name) {
           case 'entry-info': {
             const result = await handleEntryJob(
@@ -802,12 +808,12 @@ export function createEntrySyncWorker(
                     season,
                     entryIds,
                     targetEventId,
-                    retrying ? effectiveJobData.requestWatermark : undefined,
+                    retrying ? effectiveJobData.requestWatermark : finalRefreshAfter,
                   );
                   return planEntryInfoSyncWork(
                     entryIds,
                     requiredEntryIds,
-                    shouldRefreshEntryInfoFromSource(effectiveJobData),
+                    !finalRefreshAfter && shouldRefreshEntryInfoFromSource(effectiveJobData),
                   );
                 },
               },
@@ -966,7 +972,7 @@ export function createEntrySyncWorker(
                   if (targetEventId === undefined) {
                     return { requiredEntryIds: entryIds, reusedUnits: 0 };
                   }
-                  if (isExplicitEntryRepairRequest(effectiveJobData)) {
+                  if (!finalRefreshAfter && isExplicitEntryRepairRequest(effectiveJobData)) {
                     return { requiredEntryIds: entryIds, reusedUnits: 0 };
                   }
                   const retrying = effectiveJobData?.executionIntent === 'retry';

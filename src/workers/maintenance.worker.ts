@@ -718,6 +718,7 @@ async function processMaintenanceJob(job: Job<MaintenanceJobData>): Promise<unkn
               await enqueueEntryTransfersSyncJob(season, 'catchup', {
                 entryIds: [...finalizationReadiness.missingTransferEntryIds],
                 eventId,
+                executionIntent: 'reconcile',
                 freshAfter: finalizationReadiness.dataCheckedAt,
                 queueKey: `my-fpl-finalization-transfers-${season.seasonId}-${eventId}-${transferRefreshScope}`,
                 deduplicationId: `my-fpl-finalization-transfers-${season.seasonId}-${eventId}-${finalizationReadiness.dataCheckedAt}-${transferRefreshScope}`,

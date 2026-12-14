@@ -1385,6 +1385,12 @@ describe('Live League V2 finalization freshness fences', () => {
   test('accepts source evidence at or after the event finalization boundary', () => {
     const boundary = '2026-08-30T00:00:00.000Z';
     expect(isTimestampAtOrAfter(boundary, boundary)).toBe(true);
+    expect(
+      isTimestampAtOrAfter('2026-08-30T08:00:00.123455+08:00', '2026-08-30T00:00:00.123456Z'),
+    ).toBe(false);
+    expect(
+      isTimestampAtOrAfter('2026-08-30T08:00:00.123456+08:00', '2026-08-30T00:00:00.123456Z'),
+    ).toBe(true);
     expect(isTimestampAtOrAfter('2026-08-30T00:00:01.000Z', boundary)).toBe(true);
   });
 
