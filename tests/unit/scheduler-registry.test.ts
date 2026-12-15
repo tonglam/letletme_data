@@ -28,7 +28,12 @@ import {
   schedulerPlanKey,
   schedulerPlanObservationCanBeRemembered,
   shouldRevisitSchedulerPlan,
+  resumedLiveSnapshotPlan,
 } from '../../src/scheduler/scheduler.service';
+import { singleTransformedEventFixture } from '../fixtures/events.fixtures';
+import { eventRepository } from '../../src/repositories/events';
+import { fixtureRepository } from '../../src/repositories/fixtures';
+import type { SchedulerObligation } from '../../src/repositories/scheduler-obligations';
 import { mockFixture1 } from '../fixtures/fixtures.fixtures';
 import { TEST_SEASON } from '../fixtures/seasons.fixtures';
 import {
@@ -585,6 +590,103 @@ describe('standalone scheduler registry', () => {
       source: 'catchup',
       evidence: { cadence: 'five-minute', offsetMs: 60_000 },
     });
+  });
+
+  test('resumes the same settled bucket once per newer active target', () => {
+    const scopeKey = 'test:event:3';
+    const at = Date.parse('2026-12-14T22:00:22Z');
+    const now = at + 150_000;
+    const plan = {
+      eventId: 3,
+      scopeKey,
+      source: 'reconcile' as const,
+      periodKey: 'live-3-GW_REVIEW-3600000-1-live',
+      dueAt: new Date(at - 22_000),
+      evidence: {
+        lifecycleState: 'GW_REVIEW',
+        decisionObservedAtMs: now,
+        expectedNextCheckAt: new Date(now + 3_600_000).toISOString(),
+        picksGateRequired: true,
+      },
+    };
+    const prior = {
+      ...plan,
+      jobName: 'live-snapshot',
+      obligationId: 'review',
+      cadence: 'hourly',
+      timezone: 'UTC',
+      generation: 1,
+      attempts: 1,
+      bullJobId: null,
+      runId: null,
+      completedAt: new Date(at + 20_000),
+      leaseOwner: null,
+      leaseExpiresAt: null,
+      status: 'succeeded',
+      evidence: { decisionObservedAtMs: at },
+    } satisfies SchedulerObligation;
+    const live = {
+      ...prior,
+      periodKey: 'live-3-LIVE_ACTIVE-30000-2-live',
+      obligationId: 'live',
+      evidence: { decisionObservedAtMs: now - 30_000 },
+    };
+    const resumed = resumedLiveSnapshotPlan(plan, prior, live)!;
+    expect(resumed.periodKey).toBe(plan.periodKey + '-resume-live');
+    expect(resumed.dueAt).toEqual(new Date(now));
+    expect(resumed.evidence).toEqual(plan.evidence);
+    expect(resumedLiveSnapshotPlan(plan, prior, live)?.periodKey).toBe(resumed.periodKey);
+    expect(
+      resumedLiveSnapshotPlan(resumed, { ...prior, periodKey: resumed.periodKey }, live),
+    ).toBeNull();
+    expect(
+      resumedLiveSnapshotPlan(plan, prior, { ...live, periodKey: resumed.periodKey }),
+    ).toBeNull();
+    expect(resumedLiveSnapshotPlan(plan, prior, prior)).toBeNull();
+    expect(resumedLiveSnapshotPlan(plan, { ...prior, status: 'pending' }, live)).toBeNull();
+    expect(resumedLiveSnapshotPlan(plan, prior, { ...live, scopeKey: 'test:event:4' })).toBeNull();
+    for (const decisionObservedAtMs of [at - 1, at, now, now + 1]) {
+      expect(
+        resumedLiveSnapshotPlan(plan, prior, { ...live, evidence: { decisionObservedAtMs } }),
+      ).toBeNull();
+    }
+  });
+
+  test('skips duplicate provisional cascade while retaining final post-match work', async () => {
+    const coordinator = registry.find(
+      (definition) => definition.name === 'post-match-consolidation',
+    )!;
+    const context = {
+      season: TEST_SEASON,
+      currentEventId: 1,
+      events: [],
+      now: new Date('2025-08-16T00:00:22Z'),
+    };
+    const event = spyOn(eventRepository, 'findById').mockResolvedValue(
+      singleTransformedEventFixture,
+    );
+    const fixtures = spyOn(fixtureRepository, 'findAll').mockResolvedValue([mockFixture1]);
+    try {
+      expect(await coordinator.resolve({ ...context })).toEqual([]);
+      event.mockResolvedValue({
+        ...singleTransformedEventFixture,
+        finished: true,
+        dataChecked: true,
+        dataCheckedAt: new Date('2025-08-15T23:00:00Z'),
+      });
+      const final = await coordinator.resolve({ ...context });
+      expect(final).toHaveLength(1);
+      expect(final[0]?.evidence?.resultSlot).toMatch(/^final-/);
+      event.mockResolvedValue({
+        ...singleTransformedEventFixture,
+        finished: true,
+        dataChecked: true,
+      });
+      expect(await coordinator.resolve({ ...context })).toHaveLength(1);
+    } finally {
+      fixtures.mockRestore();
+      event.mockRestore();
+    }
   });
 
   test('orders live snapshot targets by the observed scheduler decision time', () => {

@@ -28,6 +28,7 @@ import {
 import {
   acknowledgeSupersededSchedulerLane,
   advanceSchedulerLane,
+  schedulerObligationAuthorityAt,
   claimSchedulerLaneDispatch,
   confirmSchedulerLaneEnqueued,
   failSchedulerLaneDispatch,
@@ -178,6 +179,46 @@ async function prepareTournamentFinalCheckpointRecoveryPlan(
     });
     return plan;
   }
+}
+
+/**
+ * A brief return to live play can supersede a completed slow bucket. When
+ * settling resumes, that old success cannot update the desk's live heartbeat.
+ * One fresh identity per intervening live target survives retries and restarts.
+ */
+export function resumedLiveSnapshotPlan(
+  plan: SchedulerObligationPlan,
+  completed: SchedulerObligation,
+  selected: SchedulerObligation,
+): SchedulerObligationPlan | null {
+  if (
+    !plan.eventId ||
+    !['GW_REVIEW', 'DAY_SETTLING', 'BETWEEN_FIXTURES'].includes(
+      String(plan.evidence?.lifecycleState),
+    ) ||
+    plan.periodKey.includes('-resume-') ||
+    completed.status !== 'succeeded' ||
+    completed.periodKey !== plan.periodKey ||
+    completed.scopeKey !== plan.scopeKey ||
+    selected.scopeKey !== plan.scopeKey ||
+    selected.jobName !== 'live-snapshot' ||
+    !selected.periodKey.startsWith(`live-${plan.eventId}-LIVE_ACTIVE-`)
+  )
+    return null;
+  const decision = plan.evidence?.decisionObservedAtMs;
+  const activeAt = schedulerObligationAuthorityAt(selected).getTime();
+  if (
+    typeof decision !== 'number' ||
+    !Number.isSafeInteger(decision) ||
+    activeAt <= schedulerObligationAuthorityAt(completed).getTime() ||
+    activeAt >= decision
+  )
+    return null;
+  return {
+    ...plan,
+    periodKey: `${plan.periodKey}-resume-${selected.obligationId}`,
+    dueAt: new Date(decision),
+  };
 }
 
 export function shouldRevisitSchedulerPlan(
@@ -1765,7 +1806,8 @@ async function runSchedulerPassUnsafe(now = new Date()): Promise<SchedulerPassRe
       }
       continue;
     }
-    for (const plan of resolution.plans) {
+    const plans = [...resolution.plans];
+    for (const plan of plans) {
       const planKey = schedulerPlanKey(definition, plan);
       // Single-flight lanes must revisit an existing period on every pass so
       // a newly-created desired target can be reconciled after a prior job
@@ -1849,6 +1891,12 @@ async function runSchedulerPassUnsafe(now = new Date()): Promise<SchedulerPassRe
               ? { preserveFreshnessHistory: true, supersedeBatchSize: 250 }
               : {}),
           });
+          // Reuse the normal reservation, freshness and fencing path. The
+          // selected target is already available under the lane lock.
+          if (definition.name === 'live-snapshot') {
+            const resumed = resumedLiveSnapshotPlan(plan, obligation, advanced.selectedDesired);
+            if (resumed) plans.push(resumed);
+          }
           singleFlightLanes.set(laneKey, {
             definition,
             context,
