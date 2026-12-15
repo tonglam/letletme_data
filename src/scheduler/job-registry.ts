@@ -2215,8 +2215,15 @@ export function createSchedulerRegistry(): readonly ScheduledJobDefinition[] {
       enqueue: async ({ context, plan, obligationId, generation, freshnessWindowId }) => {
         const eventId = plan.eventId ?? context.currentEventId;
         if (!eventId) throw new Error('Tournament results obligation has no event checkpoint');
+        // Retry eligibility moves after downstream failures. It must not
+        // invalidate an entire roster of already-accepted FINAL results.
+        // The worker also checks the current exact database boundary.
         const job = await enqueueTournamentEventResults(context.season, eventId, 'reconcile', {
-          freshAfter: plan.dueAt.toISOString(),
+          freshAfter:
+            plan.evidence?.resultSlot === 'final-checkpoint' &&
+            typeof plan.evidence.dataCheckedAt === 'string'
+              ? plan.evidence.dataCheckedAt
+              : plan.dueAt.toISOString(),
           jobId: `scheduler-${obligationId}-g${generation}`,
           obligationId,
           obligationGeneration: generation,

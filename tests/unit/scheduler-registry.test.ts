@@ -1,3 +1,4 @@
+import * as tournamentJobs from '../../src/jobs/tournament-sync.jobs';
 import * as priceChangeService from '../../src/services/price-change-predictions.service';
 import { readFileSync } from 'node:fs';
 
@@ -1607,6 +1608,47 @@ describe('standalone scheduler registry', () => {
         loadFixtures,
       ),
     ).toEqual([]);
+  });
+
+  test('a delayed tournament FINAL retry reuses the original results boundary, not its retry clock', async () => {
+    const enqueue = spyOn(tournamentJobs, 'enqueueTournamentEventResults').mockResolvedValue({
+      id: 'result',
+      data: { runId: 'job' },
+    } as never);
+    try {
+      const checked = new Date('2026-12-15T13:00:43.367Z');
+      const retry = new Date('2026-12-15T13:45:47.157Z');
+      const context = {
+        season: TEST_SEASON,
+        now: retry,
+        events: [
+          { id: 15, deadlineTime: null, finished: true, dataChecked: true, dataCheckedAt: checked },
+        ],
+      };
+      const definition = createSchedulerRegistry().find(
+        (d) => d.name === 'tournament-event-results',
+      )!;
+      const [original] = await definition.resolve(context);
+      const input = { context, obligationId: 'retry', generation: 1, freshnessWindowId: 7 };
+      await definition.enqueue({ ...input, plan: { ...original!, dueAt: retry } });
+      expect(enqueue.mock.calls[0]?.[3]).toMatchObject({
+        freshAfter: checked.toISOString(),
+        obligationGeneration: 1,
+        freshnessWindowId: 7,
+      });
+      await definition.enqueue({
+        ...input,
+        plan: {
+          ...original!,
+          periodKey: 'event-15-provisional',
+          dueAt: retry,
+          evidence: { resultSlot: 'provisional-1' },
+        },
+      });
+      expect(enqueue.mock.calls[1]?.[3]?.freshAfter).toBe(retry.toISOString());
+    } finally {
+      enqueue.mockRestore();
+    }
   });
 
   test('keeps one permanent final result checkpoint for every finalized event', async () => {
