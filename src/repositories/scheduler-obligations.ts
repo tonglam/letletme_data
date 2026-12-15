@@ -2900,6 +2900,7 @@ export async function liveFinalRetentionObligationStatuses(input: {
     periodKey: string;
     status: string;
     dueAt: Date | string;
+    dispatchDueAt: Date | string;
     generation: number | string;
     attempts: number | string;
     lastError: string | null;
@@ -2916,6 +2917,7 @@ export async function liveFinalRetentionObligationStatuses(input: {
         scope_key AS "scopeKey",
         period_key AS "periodKey",
         status,
+        due_at AS "dispatchDueAt",
         CASE
           WHEN evidence->>'scheduledDueAtMs' ~ '^[0-9]+$'
             AND (evidence->>'scheduledDueAtMs')::numeric BETWEEN 0 AND 8640000000000000
@@ -3022,6 +3024,17 @@ export async function liveFinalRetentionObligationStatuses(input: {
     }
     const latestIsOverdueState =
       latest?.status === 'pending' || latest?.status === 'failed' || latest?.status === 'retrying';
+    // The immutable schedule orders cycles and bounds the first wait.
+    // Only a worker-deferred pending row can still be inside its backoff.
+    const now = Date.now();
+    const waitingForDependency =
+      latest?.status === 'pending' &&
+      latest.evidence.deferredForPrerequisite === true &&
+      typeof latest.evidence.dependencyWaitCount === 'number' &&
+      latest.evidence.dependencyWaitCount > 0 &&
+      now - latest.dueAt.getTime() <
+        contractForSchedulerJob('live-final-retention')!.executionBudgetMs &&
+      (schedulerStatusDate(group[0]?.dispatchDueAt ?? null)?.getTime() ?? 0) > now;
     result.set(scopeKey, {
       latest,
       latestSuccess,
@@ -3038,7 +3051,9 @@ export async function liveFinalRetentionObligationStatuses(input: {
         [schedulerStatusDate(group[0]?.lastSucceededAt ?? null), latestSuccess?.completedAt ?? null]
           .filter((date): date is Date => date !== null)
           .sort((a, b) => b.getTime() - a.getTime())[0] ?? null,
-      overdue: Boolean(latest && latest.dueAt.getTime() <= Date.now() && latestIsOverdueState),
+      overdue: Boolean(
+        latest && latest.dueAt.getTime() <= now && latestIsOverdueState && !waitingForDependency,
+      ),
       consecutiveUnsuccessfulCycles,
     });
   }
