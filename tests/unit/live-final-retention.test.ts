@@ -5,7 +5,10 @@ import { eventRepository } from '../../src/repositories/events';
 import * as obligations from '../../src/repositories/scheduler-obligations';
 import { redisSingleton } from '../../src/cache/singleton';
 import { TEST_SEASON } from '../fixtures/seasons.fixtures';
-import { resolveLiveFinalizationCatchupPlans } from '../../src/scheduler/job-registry';
+import {
+  resolveLiveFinalizationCatchupPlans,
+  resolvePostMatchResultPlans,
+} from '../../src/scheduler/job-registry';
 import { liveDataResultDeferredSchedulerObligation } from '../../src/workers/live-data.worker';
 import { LIVE_JOBS } from '../../src/queues/live-data.queue';
 import { readFileSync } from 'node:fs';
@@ -312,7 +315,7 @@ describe('final entry retention recovery', () => {
 });
 
 describe('First scheduled retention during settlement', () => {
-  test('waits only for the matching live finalizer before scanning and never certifies a wait', async () => {
+  test('waits for the exact live and entry checkpoints before scanning and never certifies a wait', async () => {
     const authority = { kind: 'scheduler', obligationId: 'retention', generation: 3 } as const;
     const checkedAt = new Date(Date.now() - 180_000);
     const event = {
@@ -354,7 +357,32 @@ describe('First scheduled retention during settlement', () => {
         scopeKey: target!.scopeKey,
         periodKey: target!.periodKey,
       });
+      const [entryPlan] = await resolvePostMatchResultPlans({
+        season: TEST_SEASON,
+        events: [event],
+        now: new Date(),
+      });
+      for (const status of ['pending', 'enqueued', 'running', 'retrying']) {
+        dependency
+          .mockResolvedValueOnce({ status: 'succeeded' } as never)
+          .mockResolvedValueOnce({ status } as never);
+        expect(await run()).toEqual({
+          status: 'waiting-dependencies',
+          reasonCode: 'ENTRY_RESULTS_PENDING',
+        });
+        expect(dependency).toHaveBeenLastCalledWith({
+          jobName: 'entry-results',
+          scopeKey: entryPlan!.scopeKey,
+          periodKey: entryPlan!.periodKey,
+        });
+      }
       expect(cache).not.toHaveBeenCalled();
+      for (const status of ['succeeded', 'irrecoverable', 'skipped', 'failed', null]) {
+        dependency
+          .mockResolvedValueOnce({ status: 'succeeded' } as never)
+          .mockResolvedValueOnce(status ? ({ status } as never) : null);
+        await expect(run()).rejects.toThrow('retention scan started');
+      }
       expect(
         liveDataResultDeferredSchedulerObligation(LIVE_JOBS.LIVE_FINAL_RETENTION, {
           status: 'succeeded',

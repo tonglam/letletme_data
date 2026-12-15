@@ -1240,7 +1240,13 @@ export async function runLiveFinalRetentionV2(
   season: FplSeasonRef,
   eventId: number,
   options: Readonly<{ authority: LiveFinalRetentionAuthority; redis?: Redis }>,
-): Promise<LiveFinalRetentionResult | { status: 'waiting-dependencies' }> {
+): Promise<
+  | LiveFinalRetentionResult
+  | {
+      status: 'waiting-dependencies';
+      reasonCode: 'LIVE_FINALIZATION_PENDING' | 'ENTRY_RESULTS_PENDING';
+    }
+> {
   const event = await eventRepository.findById(season, eventId);
   const current = await eventRepository.findCurrent(season);
   if (!event) throw new Error(`Live final retention event ${eventId} does not exist`);
@@ -1271,7 +1277,19 @@ export async function runLiveFinalRetentionV2(
         ? ['pending', 'enqueued', 'running', 'retrying'].includes(finalizer.status)
         : ageMs < finalDependencyRetryDelayMs(0)
     ) {
-      return { status: 'waiting-dependencies' };
+      return { status: 'waiting-dependencies', reasonCode: 'LIVE_FINALIZATION_PENDING' };
+    }
+    // League finalization covers its rosters only. The separate entry scan
+    // owns eligible picks outside those rosters, including provisional heads.
+    if (finalizer?.status === 'succeeded') {
+      const entries = await getSchedulerObligationByIdentity({
+        jobName: 'entry-results',
+        scopeKey: `${season.seasonCode}:event:${eventId}`,
+        periodKey: `event-${eventId}-final`,
+      });
+      if (entries && ['pending', 'enqueued', 'running', 'retrying'].includes(entries.status)) {
+        return { status: 'waiting-dependencies', reasonCode: 'ENTRY_RESULTS_PENDING' };
+      }
     }
   }
   const redis = options.redis ?? (await redisSingleton.getClient());

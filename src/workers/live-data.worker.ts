@@ -383,7 +383,7 @@ async function processLiveDataJobInternal(job: Job<LiveDataJobData>) {
         const deferred = await deferSchedulerObligationForWorker({
           obligationId: fence.obligationId,
           generation: fence.generation,
-          dependencyWait: { reasonCodes: ['LIVE_FINALIZATION_PENDING'] },
+          dependencyWait: { reasonCodes: [result.reasonCode] },
           db: databaseBudget?.writeDb,
         });
         if (!deferred) throw new Error('Stale scheduler retention dependency wait');
