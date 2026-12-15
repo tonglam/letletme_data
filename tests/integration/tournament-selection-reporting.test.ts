@@ -469,6 +469,15 @@ describe('tournament Trends publication identity', () => {
 });
 
 describe('tournament selection reporting materialized view', () => {
+  test('the concurrent refresh leaves merge joins available for the non-hashable record comparison', async () => {
+    // Before/after settings alone cannot detect a bad transient setting
+    // inside the savepoint. Small fixtures also finish with a nested loop.
+    const source = await Bun.file(
+      new URL('../../src/services/tournament-selection-stats.service.ts', import.meta.url),
+    ).text();
+    expect(source).not.toMatch(/set_config\(\s*'enable_mergejoin'\s*,\s*'off'/i);
+  });
+
   test('refresh respects the surrounding mutation transaction and restores its planner settings', async () => {
     await withMutationScopes(
       { queueName: 'tournament-sync', jobName: 'tournament-selection-stats', eventId: EVENT_ID },

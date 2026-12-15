@@ -94,18 +94,17 @@ async function auditSelectionSourceScopes(
 export async function refreshTournamentSelectionStatsMaterializedView(): Promise<void> {
   const db = await getDb();
   await db.transaction(async (tx) => {
-    // The view joins aggregated picks and transfers back to eligible scopes.
-    // PostgreSQL estimated a single output row for ~30k rows and repeatedly
-    // scanned those aggregates. Prefer hash joins only inside this refresh.
-    // Disabling join methods can inflate plan costs above the JIT threshold
-    // even in tiny scopes. Avoid compiling the view for each refresh.
+    // Avoid repeated scans of the underestimated view aggregates. Keep
+    // merge joins available too: concurrent refresh checks duplicate rows
+    // using record *=, which supports merge joins but not hash joins in PG15.
+    // Penalizing nested loops can inflate plan costs above the JIT threshold.
     const [previous] = await tx.execute<{ loops: string; merges: string; jit: string }>(sql`
       SELECT current_setting('enable_nestloop') AS loops, current_setting('enable_mergejoin') AS merges,
              current_setting('jit') AS jit
     `);
     if (!previous) throw new Error('Missing selection refresh planner settings');
     await tx.execute(sql`SELECT set_config('enable_nestloop', 'off', true),
-                                set_config('enable_mergejoin', 'off', true),
+                                set_config('enable_mergejoin', 'on', true),
                                 set_config('jit', 'off', true)`);
     await tx.execute(sql`SELECT reporting.refresh_tournament_selection_stats()`);
     // On error the transaction (or nested savepoint) rolls back the settings.

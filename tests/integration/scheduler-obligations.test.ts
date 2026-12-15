@@ -202,6 +202,43 @@ describe('live picks lane', () => {
 });
 
 describe('scheduler recovery evidence', () => {
+  test('a worker deferral preserves the retention cycle clock without paging until its retry is due', async () => {
+    const sql = await getDbClient();
+    const firstDueAt = new Date(Date.now() - 180_000);
+    const scopeKey = '2627:event:15';
+    const policyVersion = 'active-season-v1';
+    await sql`INSERT INTO ops.scheduler_obligations
+      (obligation_id, job_name, scope_key, period_key, cadence, timezone, status, source,
+       due_at, generation, attempts, evidence)
+      VALUES (${OBLIGATION_ID}::uuid, 'live-final-retention', ${scopeKey}, 'retention-wait',
+        'daily', 'UTC', 'running', 'reconcile', ${firstDueAt.toISOString()}::timestamptz, 0, 1,
+        ${JSON.stringify({ retentionPolicyVersion: policyVersion, scheduledDueAtMs: firstDueAt.getTime() })}::jsonb)`;
+    expect(
+      await deferSchedulerObligationForWorker({
+        obligationId: OBLIGATION_ID,
+        generation: 0,
+        dependencyWait: { reasonCodes: ['LIVE_FINALIZATION_PENDING'] },
+      }),
+    ).toBe(true);
+    const read = async () =>
+      (
+        await liveFinalRetentionObligationStatuses({
+          scopeKeys: [scopeKey],
+          policyVersion,
+          evidenceSchemaVersion: 'live-final-retention-v2',
+        })
+      ).get(scopeKey);
+    expect(await read()).toMatchObject({
+      latest: { status: 'pending', generation: 1, dueAt: firstDueAt },
+      latestSuccess: null,
+      overdue: false,
+      consecutiveUnsuccessfulCycles: 0,
+    });
+    await sql`UPDATE ops.scheduler_obligations SET due_at = now() - interval '1 second'
+      WHERE obligation_id = ${OBLIGATION_ID}::uuid`;
+    expect((await read())?.overdue).toBe(true);
+  });
+
   test('manual retention certifies a failed row with null completion and excludes it from later targets', async () => {
     const sql = await getDbClient();
     await sql`INSERT INTO ops.scheduler_obligations
