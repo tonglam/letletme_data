@@ -5,6 +5,7 @@ assertIntegrationEnv();
 import { afterAll, beforeEach, describe, expect, test } from 'bun:test';
 
 import { getDbClient } from '../../src/db/singleton';
+import { withMutationScopes } from '../../src/utils/mutation-scopes';
 import { seasonRepository } from '../../src/repositories/seasons';
 import { refreshTournamentEntryEventSummariesMaterializedView } from '../../src/services/tournament-materialized-views.service';
 import {
@@ -468,6 +469,31 @@ describe('tournament Trends publication identity', () => {
 });
 
 describe('tournament selection reporting materialized view', () => {
+  test('refresh respects the surrounding mutation transaction and restores its planner settings', async () => {
+    await withMutationScopes(
+      { queueName: 'tournament-sync', jobName: 'tournament-selection-stats', eventId: EVENT_ID },
+      async () => {
+        const client = await getDbClient();
+        await client`SET LOCAL enable_nestloop = on`;
+        await client`SET LOCAL enable_mergejoin = off`;
+        await client`SET LOCAL jit = on`;
+        const readSettings = async () =>
+          (
+            await client`
+          SELECT pg_backend_pid() AS pid, txid_current()::text AS tx,
+                 current_setting('enable_nestloop') AS loops,
+                 current_setting('enable_mergejoin') AS merges,
+                 current_setting('jit') AS jit,
+                 current_setting('statement_timeout') AS timeout
+        `
+          )[0];
+        const before = await readSettings();
+        await refreshTournamentSelectionStatsMaterializedView();
+        expect(await readSettings()).toEqual(before);
+      },
+    );
+  });
+
   test('calculates once, uses eligible-entry denominators, and fails closed on incomplete sources', async () => {
     const sql = await getDbClient();
     const season = await seasonRepository.requireByCode('1112');
