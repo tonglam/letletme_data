@@ -1,3 +1,4 @@
+import { contractForSchedulerJob, finalDependencyRetryDelayMs } from '../domain/data-contracts';
 import { classifyDataError } from '../domain/error-classification';
 import type Redis from 'ioredis';
 import type { DbEntryEventResult } from '../db/schemas/platform.types';
@@ -54,6 +55,7 @@ import { eventRepository } from '../repositories/events';
 import {
   appendSchedulerObligationRecovery,
   getSchedulerObligation,
+  getSchedulerObligationByIdentity,
 } from '../repositories/scheduler-obligations';
 import { entryEventResultsRepository } from '../repositories/entry-event-results';
 import {
@@ -1238,7 +1240,7 @@ export async function runLiveFinalRetentionV2(
   season: FplSeasonRef,
   eventId: number,
   options: Readonly<{ authority: LiveFinalRetentionAuthority; redis?: Redis }>,
-): Promise<LiveFinalRetentionResult> {
+): Promise<LiveFinalRetentionResult | { status: 'waiting-dependencies' }> {
   const event = await eventRepository.findById(season, eventId);
   const current = await eventRepository.findCurrent(season);
   if (!event) throw new Error(`Live final retention event ${eventId} does not exist`);
@@ -1249,6 +1251,29 @@ export async function runLiveFinalRetentionV2(
     throw new Error(`Live final retention event ${eventId} has no valid data_checked timestamp`);
   }
   await assertLiveFinalRetentionAuthority(season, eventId, current?.id ?? null, options.authority);
+  // A newly data-checked event can still be producing its final league
+  // checkpoints. Use the immutable source timestamp, never the retry due time.
+  const ageMs = Date.now() - event.dataCheckedAt.getTime();
+  if (
+    options.authority.kind === 'scheduler' &&
+    ageMs >= 0 &&
+    ageMs < contractForSchedulerJob('live-final-retention')!.executionBudgetMs
+  ) {
+    const finalizer = await getSchedulerObligationByIdentity({
+      jobName: 'live-finalization',
+      scopeKey: `${season.seasonCode}:event:${eventId}`,
+      periodKey: `live-final-catchup-${eventId}-${event.dataCheckedAt.getTime()}`,
+    });
+    // The scheduler can reserve retention just before the finalizer in the
+    // same pass. Allow only one initial retry interval for that ordering.
+    if (
+      finalizer
+        ? ['pending', 'enqueued', 'running', 'retrying'].includes(finalizer.status)
+        : ageMs < finalDependencyRetryDelayMs(0)
+    ) {
+      return { status: 'waiting-dependencies' };
+    }
+  }
   const redis = options.redis ?? (await redisSingleton.getClient());
   const families = {
     global: emptyFamily(),

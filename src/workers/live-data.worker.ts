@@ -169,7 +169,8 @@ export function liveDataResultDeferredSchedulerObligation(
   jobName: string,
   result: unknown,
 ): boolean {
-  if (jobName !== LIVE_JOBS.LIVE_SNAPSHOT) return false;
+  if (jobName !== LIVE_JOBS.LIVE_SNAPSHOT && jobName !== LIVE_JOBS.LIVE_FINAL_RETENTION)
+    return false;
   if (!result || typeof result !== 'object' || Array.isArray(result)) return false;
   return (result as Record<string, unknown>).status === 'waiting-dependencies';
 }
@@ -377,6 +378,17 @@ async function processLiveDataJobInternal(job: Job<LiveDataJobData>) {
               ? { kind: 'manual-recovery', target: job.data.retentionRecoveryTarget }
               : { kind: 'manual-current' },
       });
+      if (result.status === 'waiting-dependencies') {
+        if (fence.kind !== 'complete') throw new Error('Retention wait requires a scheduler fence');
+        const deferred = await deferSchedulerObligationForWorker({
+          obligationId: fence.obligationId,
+          generation: fence.generation,
+          dependencyWait: { reasonCodes: ['LIVE_FINALIZATION_PENDING'] },
+          db: databaseBudget?.writeDb,
+        });
+        if (!deferred) throw new Error('Stale scheduler retention dependency wait');
+        return result;
+      }
       if (result.status !== 'succeeded') {
         throw new LiveFinalRetentionIncompleteError(result);
       }
