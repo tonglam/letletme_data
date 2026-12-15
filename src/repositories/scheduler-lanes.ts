@@ -315,7 +315,11 @@ export async function advanceSchedulerLane(input: {
   /** Bound one scheduler pass while a hot lane has a large backlog. */
   supersedeBatchSize?: number;
   db?: DbHandle;
-}): Promise<{ lane: SchedulerLane; shouldDispatch: boolean }> {
+}): Promise<{
+  lane: SchedulerLane;
+  shouldDispatch: boolean;
+  selectedDesired: SchedulerObligation;
+}> {
   const db = input.db ?? (await getDb());
   const desiredScheduledDueAt = scheduledDueAt(input.desiredObligation);
   const desiredAuthorityAt = schedulerObligationAuthorityAt(input.desiredObligation);
@@ -696,7 +700,7 @@ export async function advanceSchedulerLane(input: {
       (desiredRow?.status === 'pending' || desiredRow?.status === 'failed') &&
       (desiredDueAt === null || desiredDueAt.getTime() <= dbNow.getTime()) &&
       (lane.retryNotBefore === null || lane.retryNotBefore.getTime() <= dbNow.getTime());
-    return { lane, shouldDispatch };
+    return { lane, shouldDispatch, selectedDesired };
   });
 }
 

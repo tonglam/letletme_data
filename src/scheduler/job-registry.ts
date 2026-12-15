@@ -1130,6 +1130,13 @@ function postMatchMaintenanceDefinition(): ScheduledJobDefinition {
       const fixtures = await loadSchedulerFixtures(context, event.id);
       const resultSlot = getFinalizationAwarePostMatchResultsSlot(event, fixtures, context.now);
       if (!resultSlot) return [];
+      // The live lane owns provisional checks and carries the next check
+      // time. A second cascade snapshot can race it and clear desk freshness.
+      // Retain final fan-out and any slot outside that lane's coverage.
+      if (resultSlot.startsWith('provisional-') && event.deadlineTime) {
+        const decision = decideLiveLifecycle(event, fixtures, context.now);
+        if (decision.shouldFetchLive && decision.state !== 'FINALIZED') return [];
+      }
       const dateKey = formatCronDateKey(context.now);
       const hours = [6, 8, 10];
       const hour = Number(
