@@ -476,12 +476,14 @@ describe('tournament selection reporting materialized view', () => {
         const client = await getDbClient();
         await client`SET LOCAL enable_nestloop = on`;
         await client`SET LOCAL enable_mergejoin = off`;
+        await client`SET LOCAL jit = on`;
         const readSettings = async () =>
           (
             await client`
           SELECT pg_backend_pid() AS pid, txid_current()::text AS tx,
                  current_setting('enable_nestloop') AS loops,
                  current_setting('enable_mergejoin') AS merges,
+                 current_setting('jit') AS jit,
                  current_setting('statement_timeout') AS timeout
         `
           )[0];

@@ -97,17 +97,22 @@ export async function refreshTournamentSelectionStatsMaterializedView(): Promise
     // The view joins aggregated picks and transfers back to eligible scopes.
     // PostgreSQL estimated a single output row for ~30k rows and repeatedly
     // scanned those aggregates. Prefer hash joins only inside this refresh.
-    const [previous] = await tx.execute<{ loops: string; merges: string }>(sql`
-      SELECT current_setting('enable_nestloop') AS loops, current_setting('enable_mergejoin') AS merges
+    // Disabling join methods can inflate plan costs above the JIT threshold
+    // even in tiny scopes. Avoid compiling the view for each refresh.
+    const [previous] = await tx.execute<{ loops: string; merges: string; jit: string }>(sql`
+      SELECT current_setting('enable_nestloop') AS loops, current_setting('enable_mergejoin') AS merges,
+             current_setting('jit') AS jit
     `);
     if (!previous) throw new Error('Missing selection refresh planner settings');
     await tx.execute(sql`SELECT set_config('enable_nestloop', 'off', true),
-                                set_config('enable_mergejoin', 'off', true)`);
+                                set_config('enable_mergejoin', 'off', true),
+                                set_config('jit', 'off', true)`);
     await tx.execute(sql`SELECT reporting.refresh_tournament_selection_stats()`);
-    // On error the transaction (or nested savepoint) rolls back both settings.
+    // On error the transaction (or nested savepoint) rolls back the settings.
     // On success a released savepoint would otherwise leak them to the caller.
     await tx.execute(sql`SELECT set_config('enable_nestloop', ${previous.loops}, true),
-                                set_config('enable_mergejoin', ${previous.merges}, true)`);
+                                set_config('enable_mergejoin', ${previous.merges}, true),
+                                set_config('jit', ${previous.jit}, true)`);
   });
 }
 
