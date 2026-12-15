@@ -1,4 +1,5 @@
-import { getDbClient } from '../db/singleton';
+import { sql } from 'drizzle-orm';
+import { getDb, getDbClient } from '../db/singleton';
 import type { FplSeasonRef } from '../domain/fpl-season';
 import { tournamentInfoRepository } from '../repositories/tournament-infos';
 import { DatabaseError, IncompleteDataSyncError } from '../utils/errors';
@@ -91,8 +92,23 @@ async function auditSelectionSourceScopes(
 }
 
 export async function refreshTournamentSelectionStatsMaterializedView(): Promise<void> {
-  const client = await getDbClient();
-  await client`SELECT reporting.refresh_tournament_selection_stats()`;
+  const db = await getDb();
+  await db.transaction(async (tx) => {
+    // The view joins aggregated picks and transfers back to eligible scopes.
+    // PostgreSQL estimated a single output row for ~30k rows and repeatedly
+    // scanned those aggregates. Prefer hash joins only inside this refresh.
+    const [previous] = await tx.execute<{ loops: string; merges: string }>(sql`
+      SELECT current_setting('enable_nestloop') AS loops, current_setting('enable_mergejoin') AS merges
+    `);
+    if (!previous) throw new Error('Missing selection refresh planner settings');
+    await tx.execute(sql`SELECT set_config('enable_nestloop', 'off', true),
+                                set_config('enable_mergejoin', 'off', true)`);
+    await tx.execute(sql`SELECT reporting.refresh_tournament_selection_stats()`);
+    // On error the transaction (or nested savepoint) rolls back both settings.
+    // On success a released savepoint would otherwise leak them to the caller.
+    await tx.execute(sql`SELECT set_config('enable_nestloop', ${previous.loops}, true),
+                                set_config('enable_mergejoin', ${previous.merges}, true)`);
+  });
 }
 
 async function countPublishedRows(
