@@ -211,7 +211,7 @@ describe('scheduler recovery evidence', () => {
       (obligation_id, job_name, scope_key, period_key, cadence, timezone, status, source,
        due_at, generation, attempts, evidence)
       VALUES (${OBLIGATION_ID}::uuid, 'live-final-retention', ${scopeKey}, 'retention-wait',
-        'daily', 'UTC', 'running', 'reconcile', ${firstDueAt}, 0, 1,
+        'daily', 'UTC', 'running', 'reconcile', ${firstDueAt.toISOString()}::timestamptz, 0, 1,
         ${JSON.stringify({ retentionPolicyVersion: policyVersion, scheduledDueAtMs: firstDueAt.getTime() })}::jsonb)`;
     expect(
       await deferSchedulerObligationForWorker({
