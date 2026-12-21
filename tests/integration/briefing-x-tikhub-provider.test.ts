@@ -10,6 +10,7 @@ import {
   claimDueFormalRuns,
   claimDueXIdentityRuns,
   confirmFormalRunEnqueued,
+  failFormalRun,
 } from '../../src/content/acquisition/formal-run-repository';
 import { reconcileBriefingSourceRegistry } from '../../src/content/acquisition/manifest-reconciler';
 import {
@@ -45,7 +46,10 @@ function snowflakeAt(timestamp: Date): string {
   return ((BigInt(timestamp.getTime()) - X_SNOWFLAKE_EPOCH_MS) << 22n).toString();
 }
 
-async function claimOfficialTikHubRun(budgetPolicy: ReturnType<typeof compileXBudgetPolicy>) {
+async function claimOfficialAccountRun(
+  budgetPolicy: ReturnType<typeof compileXBudgetPolicy>,
+  provider: 'TIKHUB' | 'GROK_BUILD' = 'TIKHUB',
+) {
   await resetBriefingAcquisitionState();
   const bundle = await loadBriefingManifest();
   await reconcileBriefingSourceRegistry({ bundle, gitRevision: 'tikhub-provider-test' });
@@ -94,10 +98,10 @@ async function claimOfficialTikHubRun(budgetPolicy: ReturnType<typeof compileXBu
     enabledAdapters: ['X_ACCOUNT'],
     claimLimit: 1,
     xBudgetPolicy: budgetPolicy,
-    xAccountProvider: 'TIKHUB',
-    grokAdmission: 'blocked',
+    xAccountProvider: provider,
+    grokAdmission: provider === 'TIKHUB' ? 'blocked' : 'ready',
   });
-  if (!claimed) throw new Error('OfficialFPL TikHub run was not claimed');
+  if (!claimed) throw new Error('OfficialFPL account run was not claimed');
   expect(await confirmFormalRunEnqueued({ runId: claimed.runId })).toBe(true);
   return { claimed, db };
 }
@@ -115,7 +119,7 @@ function testBudgetPolicy(coverage: Awaited<ReturnType<typeof loadBriefingManife
 test('persists a TikHub timeline run with exact call accounting and no Grok follow-up', async () => {
   const bundle = await loadBriefingManifest();
   const budgetPolicy = testBudgetPolicy(bundle.coverage);
-  const { claimed, db } = await claimOfficialTikHubRun(budgetPolicy);
+  const { claimed, db } = await claimOfficialAccountRun(budgetPolicy);
 
   const result = await runFormalXWorker(claimed.job, {
     flags: {
@@ -262,7 +266,7 @@ test('persists a TikHub timeline run with exact call accounting and no Grok foll
 test('records billable TikHub page failures without creating fake empty data', async () => {
   const bundle = await loadBriefingManifest();
   const budgetPolicy = testBudgetPolicy(bundle.coverage);
-  const { claimed, db } = await claimOfficialTikHubRun(budgetPolicy);
+  const { claimed, db } = await claimOfficialAccountRun(budgetPolicy);
 
   try {
     await runFormalXWorker(claimed.job, {
@@ -386,10 +390,48 @@ test('records billable TikHub page failures without creating fake empty data', a
 test('a pending TikHub timeline uses shared capacity without blocking the Grok recovery slot', async () => {
   const bundle = await loadBriefingManifest();
   const budgetPolicy = testBudgetPolicy(bundle.coverage);
-  await claimOfficialTikHubRun(budgetPolicy);
+  await claimOfficialAccountRun(budgetPolicy);
   const trial = (claimLimit: number) =>
     claimDueXIdentityRuns({ claimLimit, budgetPolicy, grokAdmission: 'trial' });
   expect(await trial(1)).toHaveLength(0);
   expect(await trial(4)).toHaveLength(1);
   expect(await trial(4)).toHaveLength(0);
 });
+
+for (const provider of ['GROK_BUILD', 'TIKHUB'] as const) {
+  test(`admission honors the persisted ${provider} route after a provider switch`, async () => {
+    const bundle = await loadBriefingManifest();
+    const budgetPolicy = testBudgetPolicy(bundle.coverage);
+    const { claimed, db } = await claimOfficialAccountRun(budgetPolicy, provider);
+    expect(
+      await failFormalRun({
+        runId: claimed.runId,
+        failureClass: 'CONTROLLED_RETRY_TEST',
+        errorSummary: 'provider switch',
+        retryDelayMs: 0,
+      }),
+    ).toBe(true);
+    const retry = (grokAdmission: 'trial' | 'blocked') =>
+      claimDueFormalRuns({
+        enabledAdapters: ['X_ACCOUNT'],
+        claimLimit: 4,
+        xBudgetPolicy: budgetPolicy,
+        xAccountProvider: provider === 'TIKHUB' ? 'GROK_BUILD' : 'TIKHUB',
+        grokAdmission,
+      });
+    if (provider === 'GROK_BUILD') {
+      expect(await retry('blocked')).toHaveLength(0);
+      expect(
+        await db.select({ id: contentAcquisitionRuns.runId }).from(contentAcquisitionRuns),
+      ).toHaveLength(1);
+    }
+    const [replayed] = await retry(provider === 'TIKHUB' ? 'blocked' : 'trial');
+    expect(replayed?.requestHash).toBe(claimed.requestHash);
+    const trials = await claimDueXIdentityRuns({
+      claimLimit: 4,
+      budgetPolicy,
+      grokAdmission: 'trial',
+    });
+    expect(trials).toHaveLength(provider === 'TIKHUB' ? 1 : 0);
+  });
+}

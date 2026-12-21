@@ -684,6 +684,16 @@ export async function claimDueFormalRuns(input: {
       if (effectiveClaimLimit === 0) return [];
     }
 
+    const accountRoute = input.xAccountProvider === 'TIKHUB' ? 'TIKHUB_TIMELINE' : 'GROK_BUILD';
+    // Filter before LIMIT so blocked retries cannot starve independent timelines.
+    // Old immutable snapshots without providerRoute replay on Grok.
+    const tikHubDue = sql`CASE WHEN ${contentSourceSchedules.failureStreak} IN (1, 2) THEN
+      COALESCE((
+        SELECT COALESCE(r.request_snapshot->>'providerRoute', 'GROK_BUILD')
+        FROM content.acquisition_runs r
+        WHERE r.schedule_id = ${contentSourceSchedules.scheduleId} AND r.status = 'FAILED'
+        ORDER BY r.created_at DESC, r.run_id DESC LIMIT 1
+      ), ${accountRoute}) ELSE ${accountRoute}::text END = 'TIKHUB_TIMELINE'`;
     const schedules = await tx
       .select({
         scheduleId: contentSourceSchedules.scheduleId,
@@ -716,9 +726,7 @@ export async function claimDueFormalRuns(input: {
           grokSlots === 0
             ? or(
                 isNotNull(contentSourceSchedules.leaseOwner),
-                input.xAccountProvider === 'TIKHUB'
-                  ? eq(contentSourceSchedules.adapterKind, 'X_ACCOUNT')
-                  : undefined,
+                and(eq(contentSourceSchedules.adapterKind, 'X_ACCOUNT'), tikHubDue),
               )
             : undefined,
           lte(contentSourceSchedules.nextDueAt, dbNow),
@@ -824,10 +832,6 @@ export async function claimDueFormalRuns(input: {
           .where(eq(contentSourceSchedules.scheduleId, schedule.scheduleId));
         if (scheduleFailureStreak >= 3) continue;
       }
-      const usesTikHub =
-        schedule.adapterKind === 'X_ACCOUNT' && input.xAccountProvider === 'TIKHUB';
-      const usesGrok = queueKind(schedule.adapterKind) === 'X' && !usesTikHub;
-      if (usesGrok && grokSlots === 0) continue;
       const profile = getAcquisitionProfile(schedule.profileKey);
       if (!profile || profile.revision !== schedule.profileRevision) {
         await tx
@@ -980,7 +984,7 @@ export async function claimDueFormalRuns(input: {
           profileRevision: schedule.profileRevision,
           windowStart: window.windowStart.toISOString(),
           windowEnd: window.windowEnd.toISOString(),
-          providerRoute: usesTikHub ? 'TIKHUB_TIMELINE' : 'GROK_BUILD',
+          providerRoute: schedule.adapterKind === 'X_ACCOUNT' ? accountRoute : 'GROK_BUILD',
           coverageMode: schedule.scheduleRole,
           partition: {
             partitionId: partition.partitionId,
@@ -1051,6 +1055,9 @@ export async function claimDueFormalRuns(input: {
         }
       }
 
+      // A retry restores the original provider even after a configuration change.
+      const usesGrok = 'providerRoute' in request && request.providerRoute === 'GROK_BUILD';
+      if (usesGrok && grokSlots === 0) continue;
       const requestHash = sha256CanonicalJson(request);
       const attemptNo = await nextAttemptNumber(tx, schedule.jobKind, requestHash);
       const runId = randomUUID();
