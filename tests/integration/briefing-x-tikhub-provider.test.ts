@@ -8,6 +8,7 @@ import { and, eq, ne } from 'drizzle-orm';
 import { loadBriefingManifest } from '../../src/content/acquisition/acquisition-manifest';
 import {
   claimDueFormalRuns,
+  claimDueXIdentityRuns,
   confirmFormalRunEnqueued,
 } from '../../src/content/acquisition/formal-run-repository';
 import { reconcileBriefingSourceRegistry } from '../../src/content/acquisition/manifest-reconciler';
@@ -94,6 +95,7 @@ async function claimOfficialTikHubRun(budgetPolicy: ReturnType<typeof compileXBu
     claimLimit: 1,
     xBudgetPolicy: budgetPolicy,
     xAccountProvider: 'TIKHUB',
+    grokAdmission: 'blocked',
   });
   if (!claimed) throw new Error('OfficialFPL TikHub run was not claimed');
   expect(await confirmFormalRunEnqueued({ runId: claimed.runId })).toBe(true);
@@ -379,4 +381,15 @@ test('records billable TikHub page failures without creating fake empty data', a
   expect(await db.select().from(contentSourceReceiptRevisions)).toHaveLength(0);
   expect(await db.select().from(contentSourceMediaGates)).toHaveLength(0);
   expect(await db.select().from(contentPipelineOutbox)).toHaveLength(0);
+});
+
+test('a pending TikHub timeline uses shared capacity without blocking the Grok recovery slot', async () => {
+  const bundle = await loadBriefingManifest();
+  const budgetPolicy = testBudgetPolicy(bundle.coverage);
+  await claimOfficialTikHubRun(budgetPolicy);
+  const trial = (claimLimit: number) =>
+    claimDueXIdentityRuns({ claimLimit, budgetPolicy, grokAdmission: 'trial' });
+  expect(await trial(1)).toHaveLength(0);
+  expect(await trial(4)).toHaveLength(1);
+  expect(await trial(4)).toHaveLength(0);
 });

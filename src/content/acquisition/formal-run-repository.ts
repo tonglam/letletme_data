@@ -45,6 +45,7 @@ import {
   type XBudgetPolicy,
 } from './x-budget';
 import { backstopSlotEndForDueAt, latestBackstopSlotEndAt } from './registry-state';
+import type { GrokAdmission } from './host-grok-runner-client';
 import { xEndpointMayScan } from './x-identity-policy';
 
 export type RecurringAdapterKind =
@@ -367,22 +368,40 @@ async function nextAttemptNumber(
   return Number(rows[0]?.maximum ?? 0) + 1;
 }
 
-async function outstandingXRunCount(tx: TransactionHandle, dbNow: Date): Promise<number> {
-  const rows = await tx.execute<{ outstanding: string | number }>(sql`
-    SELECT count(*)::integer AS outstanding
+async function remainingXCapacity(
+  tx: TransactionHandle,
+  dbNow: Date,
+  limit: number,
+  admission: GrokAdmission = 'ready',
+) {
+  // A TikHub timeline occupies a queue slot but must not consume the single
+  // Grok recovery slot. Missing route metadata is counted conservatively.
+  const rows = await tx.execute<{ outstanding: number; grok: number }>(sql`
+    SELECT count(*)::integer AS outstanding,
+      (count(*) FILTER (WHERE request_snapshot->>'providerRoute' IS DISTINCT FROM 'TIKHUB_TIMELINE'))::integer AS grok
     FROM content.acquisition_runs
     WHERE adapter_kind IN ('X_ACCOUNT', 'X_SEMANTIC')
       AND status IN ('PENDING', 'RUNNING')
       AND (lease_expires_at IS NULL OR lease_expires_at > ${dbNow.toISOString()}::timestamptz)
   `);
   const outstanding = Number(rows[0]?.outstanding ?? 0);
-  if (!Number.isSafeInteger(outstanding) || outstanding < 0) {
+  const grok = Number(rows[0]?.grok ?? 0);
+  if (
+    !Number.isSafeInteger(outstanding) ||
+    outstanding < 0 ||
+    !Number.isSafeInteger(grok) ||
+    grok < 0 ||
+    grok > outstanding
+  ) {
     throw new Error('Outstanding X acquisition run count is invalid');
   }
-  return outstanding;
+  const total = Math.max(0, limit - outstanding);
+  const grokLimit = admission === 'ready' ? limit : admission === 'trial' ? 1 : 0;
+  return { total, grok: Math.min(total, Math.max(0, grokLimit - grok)) };
 }
 
 export async function claimDueXIdentityRuns(input: {
+  grokAdmission?: GrokAdmission;
   claimLimit: number;
   budgetPolicy: XBudgetPolicy;
   db?: DbHandle;
@@ -448,9 +467,13 @@ export async function claimDueXIdentityRuns(input: {
         );
       await releaseXRunBudgets({ tx, runId: stale.runId, dbNow });
     }
-    const availableClaimLimit = Math.max(
-      0,
-      input.claimLimit - (await outstandingXRunCount(tx, dbNow)),
+    // Even with admission closed the scheduler owns expired leases and reservations.
+    if (input.grokAdmission === 'blocked') return [];
+    const { grok: availableClaimLimit } = await remainingXCapacity(
+      tx,
+      dbNow,
+      input.claimLimit,
+      input.grokAdmission,
     );
     if (availableClaimLimit === 0) return [];
     const dueEndpoints = await tx
@@ -617,6 +640,7 @@ export async function claimDueXIdentityRuns(input: {
 }
 
 export async function claimDueFormalRuns(input: {
+  grokAdmission?: GrokAdmission;
   enabledAdapters: readonly RecurringAdapterKind[];
   claimLimit: number;
   xBudgetPolicy?: XBudgetPolicy;
@@ -649,11 +673,14 @@ export async function claimDueFormalRuns(input: {
       (adapter) => adapter === 'X_ACCOUNT' || adapter === 'X_SEMANTIC',
     );
     let effectiveClaimLimit = input.claimLimit;
+    let grokSlots = input.claimLimit;
     if (isXClaim) {
       // Count PENDING as well as RUNNING: the scheduler has already handed
       // those jobs to BullMQ and they still consume the bounded X capacity.
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('briefing-x-capacity-v1'))`);
-      effectiveClaimLimit = Math.max(0, input.claimLimit - (await outstandingXRunCount(tx, dbNow)));
+      const capacity = await remainingXCapacity(tx, dbNow, input.claimLimit, input.grokAdmission);
+      effectiveClaimLimit = capacity.total;
+      grokSlots = capacity.grok;
       if (effectiveClaimLimit === 0) return [];
     }
 
@@ -685,6 +712,15 @@ export async function claimDueFormalRuns(input: {
         and(
           eq(contentSourceSchedules.status, 'active'),
           inArray(contentSourceSchedules.adapterKind, input.enabledAdapters),
+          // Don't let blocked Grok work crowd out TikHub or expired leases.
+          grokSlots === 0
+            ? or(
+                isNotNull(contentSourceSchedules.leaseOwner),
+                input.xAccountProvider === 'TIKHUB'
+                  ? eq(contentSourceSchedules.adapterKind, 'X_ACCOUNT')
+                  : undefined,
+              )
+            : undefined,
           lte(contentSourceSchedules.nextDueAt, dbNow),
           or(
             isNull(contentSourceSchedules.leaseExpiresAt),
@@ -788,6 +824,10 @@ export async function claimDueFormalRuns(input: {
           .where(eq(contentSourceSchedules.scheduleId, schedule.scheduleId));
         if (scheduleFailureStreak >= 3) continue;
       }
+      const usesTikHub =
+        schedule.adapterKind === 'X_ACCOUNT' && input.xAccountProvider === 'TIKHUB';
+      const usesGrok = queueKind(schedule.adapterKind) === 'X' && !usesTikHub;
+      if (usesGrok && grokSlots === 0) continue;
       const profile = getAcquisitionProfile(schedule.profileKey);
       if (!profile || profile.revision !== schedule.profileRevision) {
         await tx
@@ -940,10 +980,7 @@ export async function claimDueFormalRuns(input: {
           profileRevision: schedule.profileRevision,
           windowStart: window.windowStart.toISOString(),
           windowEnd: window.windowEnd.toISOString(),
-          providerRoute:
-            schedule.adapterKind === 'X_ACCOUNT' && input.xAccountProvider === 'TIKHUB'
-              ? 'TIKHUB_TIMELINE'
-              : 'GROK_BUILD',
+          providerRoute: usesTikHub ? 'TIKHUB_TIMELINE' : 'GROK_BUILD',
           coverageMode: schedule.scheduleRole,
           partition: {
             partitionId: partition.partitionId,
@@ -1101,6 +1138,7 @@ export async function claimDueFormalRuns(input: {
           updatedAt: dbNow,
         })
         .where(eq(contentSourceSchedules.scheduleId, schedule.scheduleId));
+      if (usesGrok) grokSlots -= 1;
       const job = acquisitionJobV1Schema.parse({ schemaVersion: 1, runId });
       claimed.push({
         runId,

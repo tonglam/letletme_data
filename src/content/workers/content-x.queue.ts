@@ -9,11 +9,7 @@ import type { ClaimedFormalRun } from '../acquisition/formal-run-repository';
 import { getContentRuntimeFlags } from '../config';
 import { logError, logInfo } from '../../utils/logger';
 import { getQueueConnection } from '../../utils/queue';
-import {
-  runFormalXWorker,
-  type GrokBuildExecutorLike,
-  type TikHubXTimelineExecutorLike,
-} from './formal-x.worker';
+import { runFormalXWorker, type TikHubXTimelineExecutorLike } from './formal-x.worker';
 import { BULL_COMPLETED_RETENTION, BULL_FAILED_RETENTION } from '../../queues/retention';
 import { isQueueDrainOnly, QueueDrainOnlyError } from '../../services/queue-governance.service';
 
@@ -88,7 +84,7 @@ export function createConfiguredTikHubXTimeline(): TikHubXTimelineClient {
 }
 
 export function createFormalXWorkerRuntime(
-  executor: GrokBuildExecutorLike = createConfiguredHostGrokRunner(),
+  executor = createConfiguredHostGrokRunner(),
   xBudgetPolicy?: XBudgetPolicy,
   tikhubExecutor?: TikHubXTimelineExecutorLike,
 ) {

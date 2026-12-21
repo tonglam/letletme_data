@@ -222,6 +222,7 @@ async function schedulePendingFormalAcquisition(): Promise<void> {
       flags: formalXRuntime ? flags : { ...flags, xScanEnabled: false, realGrokEnabled: false },
       xBudgetPolicy: xBudgetPolicy ?? undefined,
       xSchedulingPaused,
+      grokRunner: formalXRuntime?.executor,
       enqueueHttp: enqueueFormalHttpRun,
       enqueueX: enqueueFormalXRun,
     });
