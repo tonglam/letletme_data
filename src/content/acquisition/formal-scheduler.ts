@@ -8,9 +8,10 @@ import {
   type ClaimedFormalRun,
   type RecurringAdapterKind,
 } from './formal-run-repository';
+import type { HostGrokRunnerClient, GrokAdmission } from './host-grok-runner-client';
 import type { XBudgetPolicy } from './x-budget';
 import { failXIdentityRun } from './x-identity-repository';
-import { logError, logInfo } from '../../utils/logger';
+import { logError, logInfo, logWarn } from '../../utils/logger';
 import { QueueDrainOnlyError } from '../../services/queue-governance.service';
 
 export type FormalRunEnqueuer = (run: ClaimedFormalRun) => Promise<unknown>;
@@ -33,11 +34,32 @@ function httpAdapters(flags: ContentRuntimeFlags): readonly RecurringAdapterKind
     : ['RSS_ATOM', 'PODCAST_FEED'];
 }
 
+let lastAdmission: GrokAdmission | undefined;
+
+async function readGrokAdmission(
+  runner: Pick<HostGrokRunnerClient, 'schedulingAdmission'>,
+): Promise<GrokAdmission> {
+  let admission: GrokAdmission;
+  try {
+    admission = await runner.schedulingAdmission();
+  } catch {
+    // Unreachable, untrusted or incompatible runner. Keep independent providers running.
+    admission = 'blocked';
+  }
+  if (admission !== lastAdmission) {
+    const log = admission === 'blocked' ? logWarn : logInfo;
+    log('Formal Grok scheduling admission changed', { admission });
+    lastAdmission = admission;
+  }
+  return admission;
+}
+
 export async function scheduleFormalAcquisition(input: {
   fullRolloutEligible: boolean;
   flags?: ContentRuntimeFlags;
   xBudgetPolicy?: XBudgetPolicy;
   xSchedulingPaused?: boolean;
+  grokRunner: Pick<HostGrokRunnerClient, 'schedulingAdmission'> | undefined;
   enqueueX: FormalRunEnqueuer;
   enqueueHttp: FormalRunEnqueuer;
 }): Promise<FormalSchedulerResult> {
@@ -51,15 +73,23 @@ export async function scheduleFormalAcquisition(input: {
   }
 
   const xCapacity = flags.grokConcurrency * 2;
-  if (!xSchedulingPaused && flags.xScanEnabled && flags.realGrokEnabled && !input.xBudgetPolicy) {
+  const xEnabled = !xSchedulingPaused && flags.xScanEnabled && flags.realGrokEnabled;
+  if (xEnabled && !input.xBudgetPolicy) {
     throw new Error('Formal X scheduling requires an explicit budget policy');
   }
+  const admission =
+    xEnabled && input.grokRunner
+      ? readGrokAdmission(input.grokRunner)
+      : Promise.resolve('blocked' as const);
   const [identityRuns, httpRuns] = await Promise.all([
-    !xSchedulingPaused && flags.xScanEnabled && flags.realGrokEnabled
-      ? claimDueXIdentityRuns({
-          claimLimit: xCapacity,
-          budgetPolicy: input.xBudgetPolicy!,
-        })
+    xEnabled
+      ? admission.then((grokAdmission) =>
+          claimDueXIdentityRuns({
+            claimLimit: xCapacity,
+            budgetPolicy: input.xBudgetPolicy!,
+            grokAdmission,
+          }),
+        )
       : Promise.resolve([]),
     claimDueFormalRuns({
       enabledAdapters: httpAdapters(flags),
@@ -76,6 +106,7 @@ export async function scheduleFormalAcquisition(input: {
         claimLimit: xCapacity,
         xBudgetPolicy: input.xBudgetPolicy,
         xAccountProvider: flags.xAccountProvider,
+        grokAdmission: await admission,
       });
   const runs = [...identityRuns, ...xRuns, ...httpRuns];
   let enqueued = 0;

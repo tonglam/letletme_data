@@ -55,6 +55,8 @@ const hostGrokProbeResponseSchema = z.discriminatedUnion('ok', [
 
 const PROBE_TIMEOUT_MS = 60_000;
 const HEALTH_TIMEOUT_MS = 5_000;
+const FAILED_PROBE_RETRY_MS = 30 * 60_000;
+export type GrokAdmission = 'ready' | 'trial' | 'blocked';
 const EXECUTION_DEADLINE_MS = 5 * 60_000;
 
 type HostGrokRunnerClientOptions = Readonly<{
@@ -224,13 +226,32 @@ export class HostGrokRunnerClient {
     }
   }
 
-  private async inspectHealth(
-    hooks?: Pick<
-      GrokBuildExecutionHooks,
-      'onProbeRequest' | 'onProbeProcessStart' | 'onProbeCompleted'
-    >,
-    deadlineAt = Date.now() + EXECUTION_DEADLINE_MS,
-  ): Promise<void> {
+  private assertIdentity(health: z.infer<typeof hostGrokHealthSchema>): void {
+    if (health.grokVersion !== this.expectedVersion) {
+      throw new GrokBuildExecutionError(
+        'GROK_VERSION_MISMATCH',
+        `Expected Grok Build ${this.expectedVersion}, observed ${health.grokVersion}`,
+      );
+    }
+    if (
+      this.expectedRunnerReleaseSha &&
+      this.expectedRunnerReleaseSha !== 'unknown' &&
+      health.runnerReleaseSha !== this.expectedRunnerReleaseSha
+    ) {
+      throw new GrokBuildExecutionError(
+        'RUNNER_RELEASE_MISMATCH',
+        `Expected runner release ${this.expectedRunnerReleaseSha}, observed ${health.runnerReleaseSha}`,
+      );
+    }
+    if (health.outputContractRevision !== GROK_OUTPUT_CONTRACT_REVISION) {
+      throw new GrokBuildExecutionError(
+        'RUNNER_IDENTITY_MISMATCH',
+        'Host Grok runner output contract revision is not supported',
+      );
+    }
+  }
+
+  private async readHealth(deadlineAt: number) {
     const remainingTimeout = (maximumMs: number): number => {
       const remainingMs = deadlineAt - Date.now();
       if (remainingMs <= 0) {
@@ -238,79 +259,73 @@ export class HostGrokRunnerClient {
       }
       return Math.min(maximumMs, remainingMs);
     };
-    const readHealth = async (): Promise<{
-      response: JsonResponse;
-      health: z.infer<typeof hostGrokHealthSchema>;
-    }> => {
-      try {
-        const response = await requestJson({
-          socketPath: this.socketPath,
-          path: '/v1/health',
-          method: 'GET',
-          timeoutMs: remainingTimeout(Math.min(this.timeoutMs, HEALTH_TIMEOUT_MS)),
-          maximumResponseBytes: 32 * 1024,
-        });
-        const health = hostGrokHealthSchema.safeParse(response.body);
-        if (!health.success) {
-          throw new GrokBuildExecutionError(
-            'RUNNER_NOT_READY',
-            'Host Grok runner health response is invalid',
-          );
-        }
-        return { response, health: health.data };
-      } catch (error) {
-        if (error instanceof GrokBuildExecutionError) throw error;
-        throw new GrokBuildExecutionError('RUNNER_UNAVAILABLE', errorMessage(error));
+    try {
+      const response = await requestJson({
+        socketPath: this.socketPath,
+        path: '/v1/health',
+        method: 'GET',
+        timeoutMs: remainingTimeout(Math.min(this.timeoutMs, HEALTH_TIMEOUT_MS)),
+        maximumResponseBytes: 32 * 1024,
+      });
+      const health = hostGrokHealthSchema.safeParse(response.body);
+      if (!health.success) {
+        throw new GrokBuildExecutionError(
+          'RUNNER_NOT_READY',
+          'Host Grok runner health response is invalid',
+        );
       }
-    };
+      this.assertIdentity(health.data);
+      return { statusCode: response.statusCode, health: health.data };
+    } catch (error) {
+      if (error instanceof GrokBuildExecutionError) throw error;
+      throw new GrokBuildExecutionError('RUNNER_UNAVAILABLE', errorMessage(error));
+    }
+  }
 
-    const assertIdentity = (health: z.infer<typeof hostGrokHealthSchema>): void => {
-      if (health.grokVersion !== this.expectedVersion) {
-        throw new GrokBuildExecutionError(
-          'GROK_VERSION_MISMATCH',
-          `Expected Grok Build ${this.expectedVersion}, observed ${health.grokVersion}`,
-        );
-      }
-      if (
-        this.expectedRunnerReleaseSha &&
-        this.expectedRunnerReleaseSha !== 'unknown' &&
-        health.runnerReleaseSha !== this.expectedRunnerReleaseSha
-      ) {
-        throw new GrokBuildExecutionError(
-          'RUNNER_RELEASE_MISMATCH',
-          `Expected runner release ${this.expectedRunnerReleaseSha}, observed ${health.runnerReleaseSha}`,
-        );
-      }
-      if (health.outputContractRevision !== GROK_OUTPUT_CONTRACT_REVISION) {
-        throw new GrokBuildExecutionError(
-          'RUNNER_IDENTITY_MISMATCH',
-          'Host Grok runner output contract revision is not supported',
-        );
-      }
-    };
+  // Admission can only read the socket. The first admitted job still owns
+  // the budget, the real probe and the execution-time identity check.
+  async schedulingAdmission(): Promise<GrokAdmission> {
+    const { statusCode, health } = await this.readHealth(Date.now() + HEALTH_TIMEOUT_MS);
+    if (statusCode === 200 && health.ready && health.lastXProbeOk === true) return 'ready';
+    if (statusCode !== 503 || health.ready) return 'blocked';
+    if (health.lastXProbeOk === true && health.lastXProbeAt !== null) return 'ready';
+    if (health.lastXProbeOk === null && health.lastXProbeAt === null) return 'trial';
+    if (
+      health.lastXProbeOk === false &&
+      health.lastXProbeAt !== null &&
+      Date.now() - Date.parse(health.lastXProbeAt) >= FAILED_PROBE_RETRY_MS
+    )
+      return 'trial';
+    return 'blocked';
+  }
 
-    let healthResponse = await readHealth();
-    assertIdentity(healthResponse.health);
+  private async inspectHealth(
+    hooks?: Pick<
+      GrokBuildExecutionHooks,
+      'onProbeRequest' | 'onProbeProcessStart' | 'onProbeCompleted'
+    >,
+    deadlineAt = Date.now() + EXECUTION_DEADLINE_MS,
+  ): Promise<void> {
+    let healthResponse = await this.readHealth(deadlineAt);
     // A known successful process that has merely been idle may use the real
     // scan as its next liveness check. Health remains stale until it succeeds.
     // New/restarted processes and explicit failures still require a probe.
     if (
-      healthResponse.response.statusCode === 503 &&
+      healthResponse.statusCode === 503 &&
       healthResponse.health.lastXProbeOk === true &&
       healthResponse.health.lastXProbeAt !== null
     )
       return;
     if (
-      healthResponse.response.statusCode !== 200 ||
+      healthResponse.statusCode !== 200 ||
       !healthResponse.health.ready ||
       healthResponse.health.lastXProbeOk !== true
     ) {
       await this.refreshProbe(hooks, deadlineAt);
-      healthResponse = await readHealth();
-      assertIdentity(healthResponse.health);
+      healthResponse = await this.readHealth(deadlineAt);
     }
     if (
-      healthResponse.response.statusCode !== 200 ||
+      healthResponse.statusCode !== 200 ||
       !healthResponse.health.ready ||
       healthResponse.health.lastXProbeOk !== true
     ) {

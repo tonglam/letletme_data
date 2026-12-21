@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
+import { afterAll, beforeEach, describe, expect, mock, spyOn, test } from 'bun:test';
 
 import { TEST_SEASON } from '../fixtures/seasons.fixtures';
 
@@ -100,9 +100,14 @@ mock.module('../../src/services/events.service', () => ({
   },
 }));
 
-mock.module('../../src/services/queue-run-tracker', () => ({
-  trackQueueRunJob: async () => undefined,
-}));
+const tracker = await import('../../src/services/queue-run-tracker');
+const trackJob = spyOn(tracker, 'trackQueueRunJob').mockResolvedValue(undefined);
+const governance = await import('../../src/services/queue-governance.service');
+const drainOnly = spyOn(governance, 'isQueueDrainOnly').mockResolvedValue(false);
+afterAll(() => {
+  drainOnly.mockRestore();
+  trackJob.mockRestore();
+});
 
 const { logger } = await import('../../src/utils/logger');
 const {

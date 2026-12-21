@@ -50,6 +50,7 @@ async function fakeRunner(input: {
   metadataMismatch?: boolean;
   probeReady?: boolean;
   idleSuccess?: boolean;
+  failedProbeAt?: string;
   probeRefreshSucceeds?: boolean;
   malformedResponse?: boolean;
 }) {
@@ -57,6 +58,7 @@ async function fakeRunner(input: {
   const socketPath = join(directory, 'runner.sock');
   const releaseSha = input.releaseSha ?? 'abc1234';
   let probeReady = input.probeReady !== false;
+  let probes = 0;
   const server = createServer((request, response) => {
     const send = (status: number, value: unknown) => {
       const body = JSON.stringify(value);
@@ -77,8 +79,8 @@ async function fakeRunner(input: {
           ? '2026-01-01T00:00:00.000Z'
           : probeReady
             ? new Date().toISOString()
-            : null,
-        lastXProbeOk: probeReady || input.idleSuccess ? true : null,
+            : (input.failedProbeAt ?? null),
+        lastXProbeOk: probeReady || input.idleSuccess ? true : input.failedProbeAt ? false : null,
         outputContractRevision: 3,
       });
       return;
@@ -87,6 +89,7 @@ async function fakeRunner(input: {
     request.on('data', (chunk: Buffer) => chunks.push(chunk));
     request.on('end', () => {
       if (request.method === 'POST' && request.url === '/v1/probes/x') {
+        probes++;
         if (input.probeRefreshSucceeds === true) {
           probeReady = true;
           send(200, {
@@ -217,7 +220,12 @@ async function fakeRunner(input: {
     rmSync(directory, { recursive: true, force: true });
   };
   servers.push({ close, directory });
-  return { socketPath, close, setProbeReady: (ready: boolean) => (probeReady = ready) };
+  return {
+    socketPath,
+    close,
+    probes: () => probes,
+    setProbeReady: (ready: boolean) => (probeReady = ready),
+  };
 }
 
 afterEach(async () => {
@@ -283,7 +291,43 @@ describe('host Grok runner client contract', () => {
       expectedRunnerReleaseSha: 'abc1234',
       timeoutMs: 2_000,
     });
+    await expect(client.schedulingAdmission()).rejects.toThrow('runner release');
     await expect(client.assertVersion()).rejects.toThrow('runner release');
+  });
+
+  test('admission uses only GET and reopens on observed success without waiting for cooldown', async () => {
+    const runner = await fakeRunner({ probeReady: false, failedProbeAt: new Date().toISOString() });
+    const client = new HostGrokRunnerClient({
+      socketPath: runner.socketPath,
+      expectedVersion: '1.0.5',
+      timeoutMs: 2_000,
+    });
+    expect(await client.schedulingAdmission()).toBe('blocked');
+    expect(await client.schedulingAdmission()).toBe('blocked');
+    runner.setProbeReady(true);
+    expect(await client.schedulingAdmission()).toBe('ready');
+    expect(runner.probes()).toBe(0);
+  });
+
+  test('only admits a trial on cold start or after a failed probe has cooled down', async () => {
+    for (const [minutes, expected] of [
+      [null, 'trial'],
+      [29, 'blocked'],
+      [31, 'trial'],
+    ] as const) {
+      const runner = await fakeRunner({
+        probeReady: false,
+        failedProbeAt:
+          minutes === null ? undefined : new Date(Date.now() - minutes * 60_000).toISOString(),
+      });
+      const client = new HostGrokRunnerClient({
+        socketPath: runner.socketPath,
+        expectedVersion: '1.0.5',
+        timeoutMs: 2_000,
+      });
+      expect(await client.schedulingAdmission()).toBe(expected);
+      expect(runner.probes()).toBe(0);
+    }
   });
 
   test('fails closed until a recent real X probe is recorded', async () => {
@@ -305,6 +349,7 @@ describe('host Grok runner client contract', () => {
       expectedRunnerReleaseSha: 'abc1234',
       timeoutMs: 2_000,
     });
+    expect(await client.schedulingAdmission()).toBe('ready');
     let probes = 0;
     await client.assertVersion({
       onProbeRequest: async () => {

@@ -12,9 +12,13 @@ import {
   confirmFormalRunEnqueued,
   failFormalRun,
 } from '../../src/content/acquisition/formal-run-repository';
+import { scheduleFormalAcquisition } from '../../src/content/acquisition/formal-scheduler';
+import { compileXBudgetPolicy } from '../../src/content/acquisition/x-budget';
+import { getContentRuntimeFlags } from '../../src/content/config';
 import { reconcileBriefingSourceRegistry } from '../../src/content/acquisition/manifest-reconciler';
 import {
   contentAcquisitionRuns,
+  contentAcquisitionBudgetReservations,
   contentSourceSchedules,
 } from '../../src/db/schemas/content.schema';
 import { databaseSingleton, getDb } from '../../src/db/singleton';
@@ -132,4 +136,73 @@ test('concurrent formal schedulers claim each due feed exactly once with runId-o
     .from(contentSourceSchedules)
     .where(eq(contentSourceSchedules.jobKind, 'FEED_POLL'));
   expect(count).toBe(expectedFeedCount);
+});
+
+test('unhealthy Grok creates no runs or reservations while feeds proceed and concurrent recovery admits one trial', async () => {
+  await resetBriefingAcquisitionState();
+  const bundle = await loadBriefingManifest();
+  await reconcileBriefingSourceRegistry({ bundle, gitRevision: 'grok-admission-test' });
+  const db = await getDb();
+  await db
+    .update(contentSourceSchedules)
+    .set({
+      nextDueAt: new Date(Date.now() - 60_000),
+      status: 'active',
+    })
+    .where(inArray(contentSourceSchedules.adapterKind, ['RSS_ATOM', 'X_SEMANTIC']));
+  const enqueuedX: string[] = [];
+  const enqueuedHttp: string[] = [];
+  const input = {
+    flags: {
+      ...getContentRuntimeFlags(),
+      pipelineEnabled: true,
+      httpAcquisitionEnabled: true,
+      xScanEnabled: true,
+      realGrokEnabled: true,
+      xAccountProvider: 'GROK_BUILD' as const,
+      grokConcurrency: 2,
+    },
+    fullRolloutEligible: true,
+    xBudgetPolicy: compileXBudgetPolicy({
+      coverage: bundle.coverage,
+      globalRolling24hLimit: 2400,
+      final90Rolling90mLimit: 300,
+    }),
+    enqueueX: async (job: { runId: string }) => enqueuedX.push(job.runId),
+    enqueueHttp: async (job: { runId: string }) => enqueuedHttp.push(job.runId),
+  };
+  const xRows = () =>
+    db
+      .select({ jobKind: contentAcquisitionRuns.jobKind })
+      .from(contentAcquisitionRuns)
+      .where(inArray(contentAcquisitionRuns.adapterKind, ['X_ACCOUNT', 'X_SEMANTIC']));
+  await scheduleFormalAcquisition({
+    ...input,
+    grokRunner: {
+      schedulingAdmission: async () => {
+        throw new Error('socket unavailable');
+      },
+    },
+  });
+  await scheduleFormalAcquisition({
+    ...input,
+    grokRunner: { schedulingAdmission: async () => 'blocked' },
+  });
+  expect(enqueuedHttp.length).toBeGreaterThan(0);
+  expect(enqueuedX).toHaveLength(0);
+  expect(await xRows()).toHaveLength(0);
+  expect(await db.select().from(contentAcquisitionBudgetReservations)).toHaveLength(0);
+  const trial = () =>
+    scheduleFormalAcquisition({
+      ...input,
+      grokRunner: { schedulingAdmission: async () => 'trial' },
+    });
+  await Promise.all([trial(), trial()]);
+  expect(enqueuedX).toHaveLength(1);
+  expect(await xRows()).toEqual([{ jobKind: 'X_IDENTITY' }]);
+  await scheduleFormalAcquisition({
+    ...input,
+    grokRunner: { schedulingAdmission: async () => 'ready' },
+  });
+  expect(enqueuedX).toHaveLength(4);
 });

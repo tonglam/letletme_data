@@ -242,6 +242,14 @@ test('identity scheduler owns stale lease recovery and creates a fresh bounded a
     .where(eq(contentAcquisitionRuns.runId, stale.runId));
   expect(stillPending?.status).toBe('PENDING');
 
+  expect(
+    await claimDueXIdentityRuns({ claimLimit: 1, budgetPolicy, grokAdmission: 'blocked' }),
+  ).toHaveLength(0);
+  const [expired] = await db
+    .select({ status: contentAcquisitionRuns.status })
+    .from(contentAcquisitionRuns)
+    .where(eq(contentAcquisitionRuns.runId, stale.runId));
+  expect(expired?.status).toBe('FAILED');
   const [replacement] = await claimDueXIdentityRuns({ claimLimit: 1, budgetPolicy });
   if (!replacement) throw new Error('Replacement X identity run was not claimed');
   expect(replacement.runId).not.toBe(stale.runId);

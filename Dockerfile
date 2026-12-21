@@ -58,7 +58,7 @@ ENV NODE_ENV=production
 
 RUN apk add --no-cache libcrypto3=3.5.10-r0 libssl3=3.5.10-r0
 RUN apk add --no-cache \
-  busybox=1.37.0-r21 busybox-binsh=1.37.0-r21 ssl_client=1.37.0-r21 \
+  busybox=1.37.0-r24 busybox-binsh=1.37.0-r24 ssl_client=1.37.0-r24 \
   musl=1.2.5-r13 musl-utils=1.2.5-r13 \
   zlib=1.4-r0
 

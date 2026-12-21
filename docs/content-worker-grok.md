@@ -74,7 +74,12 @@ Runner 发送响应前发生 timeout、断开或进程异常时，响应会标�
 ## Data 集成
 
 `HostGrokRunnerClient` 是 content worker 唯一的 X executor。content-worker 可以先创建
-队列 runtime，但每个正式 X run 都必须在执行前验证 socket health、release SHA 和 1.0.5；
+队列 runtime。身份刷新和定时扫描在创建 Grok 任务前只读检查 `GET /v1/health`。
+连接或版本异常时停止新建 Grok 任务，已失败的探测冷却 30 分钟。冷启动或冷却结束后，
+两类任务共享一个试运行名额。观察到探测成功后，下一轮恢复正常并发。仅空闲过期且
+上次成功的进程沿用已有校验规则。暂停期间继续回收过期租约，HTTP 和 TikHub 仍可调度。
+
+每个正式 Grok run 都必须在执行前验证 socket health、release SHA 和 1.0.5；
 health 过期时的真实 probe 先扣该 run 的 X budget。部署/状态脚本通过
 `scripts/run-briefing-control-probe.sh` 创建带预算 reservation 的 control-plane run；不会
 直接绕过预算调用 probe。Runner 不可用或 probe 失败只产生明确
