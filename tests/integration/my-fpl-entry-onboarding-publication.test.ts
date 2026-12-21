@@ -473,6 +473,27 @@ describe('My FPL onboarding publication correction', () => {
     expect(corrected.publication.revision).toBeGreaterThan(first.publication.revision);
     expect(corrected.publication.contentSha256).not.toBe(first.publication.contentSha256);
 
+    const stored = await sql`
+      SELECT revision::integer, entry_id, until_revision
+      FROM competition.my_fpl_snapshot_entry_versions
+      WHERE season_id = ${SEASON.seasonId} AND event_id = ${EVENT_ID}
+      ORDER BY revision
+    `;
+    expect([...stored]).toEqual([
+      { revision: first.publication.revision, entry_id: ENTRY_IDS[0], until_revision: null },
+      { revision: corrected.publication.revision, entry_id: ENTRY_IDS[1], until_revision: null },
+    ]);
+    const pinned = await sql`
+      SELECT revision::integer, array_agg(entry_id ORDER BY entry_id) AS ids
+      FROM competition.my_fpl_snapshot_entries
+      WHERE season_id = ${SEASON.seasonId} AND event_id = ${EVENT_ID}
+      GROUP BY revision ORDER BY revision
+    `;
+    expect([...pinned]).toEqual([
+      { revision: first.publication.revision, ids: [ENTRY_IDS[0]] },
+      { revision: corrected.publication.revision, ids: [...ENTRY_IDS] },
+    ]);
+
     const repeated = await captureMyFplSnapshot(SEASON, EVENT_ID, 'PROVISIONAL', {
       snapshotDate: SNAPSHOT_DATE,
       now: CAPTURE_NOW,

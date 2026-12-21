@@ -14,6 +14,12 @@ import {
   type MyFplManagerReviewGameweekInput,
   type MyFplManagerReviewPickInput,
 } from '../domain/my-fpl-manager-review';
+import {
+  closeRemovedMyFplRows,
+  writeMyFplAggregateChanges,
+  writeMyFplBoardChanges,
+  writeMyFplEntryChanges,
+} from '../repositories/my-fpl-snapshot-versions';
 import type { Fixture } from '../types';
 import { getDbClient } from '../db/singleton';
 import {
@@ -4498,9 +4504,6 @@ async function captureMyFplSnapshotOnce(
     const pastSeasonsByEntry = groupBy(pastSeasonRows, (row) => row.entry_id);
 
     const payloadEntries: Array<{
-      season_id: number;
-      event_id: number;
-      revision: number;
       entry_id: number;
       picks_count: number;
       is_empty: boolean;
@@ -4641,9 +4644,6 @@ async function captureMyFplSnapshotOnce(
             result: resultPayload(currentResult!, picks),
           };
       payloadEntries.push({
-        season_id: season.seasonId,
-        event_id: eventId,
-        revision: 0,
         entry_id: entry.entry_id,
         picks_count: picks.length,
         is_empty: isEmpty,
@@ -4919,17 +4919,11 @@ async function captureMyFplSnapshotOnce(
       }
     }
     const tournamentPayloadRows: Array<{
-      season_id: number;
-      event_id: number;
-      revision: number;
       tournament_id: number;
       entry_id: number;
       payload: JsonRecord;
     }> = [];
     const tournamentAggregateRows: Array<{
-      season_id: number;
-      event_id: number;
-      revision: number;
       tournament_id: number;
       payload: JsonRecord;
     }> = [];
@@ -5005,18 +4999,12 @@ async function captureMyFplSnapshotOnce(
           sourceRow?.previous_group_rank ?? previousRanks.get(integerValue(row.entryId)) ?? null;
         row.fieldRank = currentRanks.get(integerValue(row.entryId)) ?? null;
         tournamentPayloadRows.push({
-          season_id: season.seasonId,
-          event_id: eventId,
-          revision: 0,
           tournament_id: tournamentId,
           entry_id: integerValue(row.entryId),
           payload: row,
         });
       }
       tournamentAggregateRows.push({
-        season_id: season.seasonId,
-        event_id: eventId,
-        revision: 0,
         tournament_id: tournamentId,
         payload: buildAggregate(tournamentId, eventId, boardRows, mappedHistory),
       });
@@ -5135,7 +5123,9 @@ async function captureMyFplSnapshotOnce(
       return { status: 'noop', publication: active };
     }
 
-    const publicationRows = await tx<{ revision: number | string; published_at: Date | string }[]>`
+    const publicationRows = await tx<
+      { revision: number | string; published_at: Date | string; first_revision: number | string }[]
+    >`
       INSERT INTO competition.my_fpl_snapshot_publications
         (season_id, event_id, snapshot_date, source_checked_at, source_min_checked_at,
          source_max_checked_at, score_source, live_publication_id, live_revision,
@@ -5143,7 +5133,7 @@ async function captureMyFplSnapshotOnce(
          active, expected_entry_count, ready_entry_count, empty_entry_count,
          not_applicable_entry_count, expected_tournament_count, ready_tournament_count,
          content_sha256, entry_scope_sha256, tournament_scope_sha256,
-         override_actor, override_reason, idempotency_key)
+         override_actor, override_reason, idempotency_key, first_data_revision)
       VALUES
         (${season.seasonId}, ${eventId}, ${snapshotDate}::date, ${sourceCheckedAtIso}::timestamptz,
          ${sourceCheckedAtIso}::timestamptz, ${sourceMaxCheckedAtIso}::timestamptz,
@@ -5153,62 +5143,45 @@ async function captureMyFplSnapshotOnce(
          ${notApplicableEntryCount},
          ${tournamentIds.length}, ${tournamentIds.length}, ${contentSha256},
          ${entryScopeSha256}, ${tournamentScopeSha256},
-         ${overrideActor}, ${overrideReason}, ${idempotencyKey})
-      RETURNING revision, published_at
+         ${overrideActor}, ${overrideReason}, ${idempotencyKey},
+         (SELECT coalesce(first_data_revision, revision)
+          FROM competition.my_fpl_snapshot_publications
+          WHERE season_id = ${season.seasonId} AND event_id = ${eventId} AND active))
+      RETURNING revision, published_at, coalesce(first_data_revision, revision) AS first_revision
     `;
     const revision = Number(publicationRows[0]?.revision);
     if (!Number.isSafeInteger(revision) || revision <= 0) {
       throw new Error('My FPL publication revision was not allocated');
     }
 
-    const entryInsertRows = payloadEntries.map((row) => ({ ...row, revision }));
-    for (const entryBatch of batches(entryInsertRows, MY_FPL_SNAPSHOT_CHILD_INSERT_BATCH_SIZE)) {
-      await tx`
-        INSERT INTO competition.my_fpl_snapshot_entries
-          (season_id, event_id, revision, entry_id, picks_count, is_empty, payload)
-        SELECT (value->>'season_id')::smallint,
-               (value->>'event_id')::integer,
-               (value->>'revision')::bigint,
-               (value->>'entry_id')::integer,
-               (value->>'picks_count')::integer,
-               (value->>'is_empty')::boolean,
-               (value->>'payload')::jsonb
-        FROM jsonb_array_elements(${JSON.stringify(entryBatch)}::jsonb) value
-      `;
+    const range = {
+      seasonId: season.seasonId,
+      eventId,
+      firstRevision: Number(publicationRows[0]!.first_revision),
+      revision,
+    };
+    for (const entryBatch of batches(payloadEntries, MY_FPL_SNAPSHOT_CHILD_INSERT_BATCH_SIZE)) {
+      await writeMyFplEntryChanges(tx, range, entryBatch);
     }
-    const tournamentInsertRows = tournamentPayloadRows.map((row) => ({ ...row, revision }));
     for (const tournamentBatch of batches(
-      tournamentInsertRows,
+      tournamentPayloadRows,
       MY_FPL_SNAPSHOT_CHILD_INSERT_BATCH_SIZE,
     )) {
-      await tx`
-        INSERT INTO competition.my_fpl_snapshot_tournament_rows
-          (season_id, event_id, revision, tournament_id, entry_id, payload)
-        SELECT (value->>'season_id')::smallint,
-               (value->>'event_id')::integer,
-               (value->>'revision')::bigint,
-               (value->>'tournament_id')::integer,
-               (value->>'entry_id')::integer,
-               value->'payload'
-        FROM jsonb_array_elements(${JSON.stringify(tournamentBatch)}::jsonb) value
-      `;
+      await writeMyFplBoardChanges(tx, range, tournamentBatch);
     }
-    const aggregateInsertRows = tournamentAggregateRows.map((row) => ({ ...row, revision }));
     for (const aggregateBatch of batches(
-      aggregateInsertRows,
+      tournamentAggregateRows,
       MY_FPL_SNAPSHOT_CHILD_INSERT_BATCH_SIZE,
     )) {
-      await tx`
-        INSERT INTO competition.my_fpl_snapshot_tournament_aggregates
-          (season_id, event_id, revision, tournament_id, payload)
-        SELECT (value->>'season_id')::smallint,
-               (value->>'event_id')::integer,
-               (value->>'revision')::bigint,
-               (value->>'tournament_id')::integer,
-               value->'payload'
-        FROM jsonb_array_elements(${JSON.stringify(aggregateBatch)}::jsonb) value
-      `;
+      await writeMyFplAggregateChanges(tx, range, aggregateBatch);
     }
+    await closeRemovedMyFplRows(
+      tx,
+      range,
+      payloadEntries,
+      tournamentPayloadRows,
+      tournamentAggregateRows,
+    );
 
     const persistedCounts = await tx<
       { entries: number; tournament_rows: number; aggregates: number }[]
