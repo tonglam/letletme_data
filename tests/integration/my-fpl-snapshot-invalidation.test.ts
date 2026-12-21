@@ -9,6 +9,12 @@ import { getDbClient } from '../../src/db/singleton';
 import { explicitSeasonRef } from '../../src/domain/fpl-season';
 import { myFplSnapshotSeasonLockScope } from '../../src/domain/my-fpl-locks';
 import {
+  closeRemovedMyFplRows,
+  writeMyFplAggregateChanges,
+  writeMyFplBoardChanges,
+  writeMyFplEntryChanges,
+} from '../../src/repositories/my-fpl-snapshot-versions';
+import {
   createTournamentManagementRepository,
   type TournamentDeleteResult,
 } from '../../src/repositories/tournament-management';
@@ -144,7 +150,7 @@ async function seed(): Promise<void> {
     )
   `;
   await sql`
-    INSERT INTO competition.my_fpl_snapshot_tournament_rows (
+    INSERT INTO competition.my_fpl_snapshot_tournament_row_versions (
       season_id, event_id, revision, tournament_id, entry_id, payload
     ) VALUES (
       ${SEASON.seasonId}, ${EVENT_ID}, ${REVISION}, ${TOURNAMENT_ID}, ${ENTRY_ID}, '{}'::jsonb
@@ -469,5 +475,128 @@ describe('My FPL snapshot invalidation outbox', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]?.idempotency_key).toBe(`manual-retention-${revision}`);
     expect(rows[0]?.updated_at).not.toBe('2026-07-31 00:00:00.123456+00');
+  });
+});
+
+test('shares unchanged My FPL bodies across retained revisions and collects only unreferenced rows', async () => {
+  await seed();
+  const sql = await getDbClient();
+  const seasonId = SEASON.seasonId;
+  await sql.begin(async (tx) => {
+    await tx`SET LOCAL ROLE letletme_data_writer`;
+    const range = { seasonId, eventId: EVENT_ID, firstRevision: REVISION, revision: REVISION };
+    const entry = (checked: string, score: number) => ({
+      entry_id: ENTRY_ID,
+      picks_count: 1,
+      is_empty: false,
+      payload: JSON.stringify({
+        entry: { id: ENTRY_ID, totalTransfers: 3, pastSeasonsCheckedAt: checked },
+        review: { score },
+      }),
+    });
+    const board = [{ tournament_id: TOURNAMENT_ID, entry_id: ENTRY_ID, payload: {} }];
+    const aggregate = [{ tournament_id: TOURNAMENT_ID, payload: { score: 1 } }];
+    await writeMyFplEntryChanges(tx, range, [entry('first', 1)]);
+    await writeMyFplAggregateChanges(tx, range, aggregate);
+    const advance = async (offset: number, checked: string, score: number) => {
+      const revision = REVISION + offset;
+      await tx`
+        UPDATE competition.my_fpl_snapshot_publications SET active = false, updated_at = now()
+        WHERE season_id = ${seasonId} AND active
+      `;
+      await tx`
+        INSERT INTO competition.my_fpl_snapshot_publications (
+          season_id, event_id, revision, first_data_revision, snapshot_date, source_checked_at,
+          published_at, kind, active, expected_entry_count, ready_entry_count, empty_entry_count,
+          expected_tournament_count, ready_tournament_count, content_sha256
+        ) VALUES (
+          ${seasonId}, ${EVENT_ID}, ${revision}, ${REVISION}, CURRENT_DATE, now(), now(),
+          'PROVISIONAL', true, 1, 1, 0, 1, 1, repeat('a', 64)
+        )
+      `;
+      const current = { ...range, revision };
+      const entries = [entry(checked, score)];
+      const rows = score === 1 ? board : [{ ...board[0]!, payload: { score } }];
+      const aggregates = [{ tournament_id: TOURNAMENT_ID, payload: { score } }];
+      await writeMyFplEntryChanges(tx, current, entries);
+      await writeMyFplBoardChanges(tx, current, rows);
+      await writeMyFplAggregateChanges(tx, current, aggregates);
+      await closeRemovedMyFplRows(tx, current, entries, rows, aggregates);
+    };
+    const counts = async () =>
+      (
+        await tx`
+      SELECT
+        (SELECT count(*)::int FROM competition.my_fpl_snapshot_entry_versions WHERE season_id = ${seasonId}) AS bodies,
+        (SELECT count(*)::int FROM competition.my_fpl_snapshot_entry_patches WHERE season_id = ${seasonId}) AS patches,
+        (SELECT count(*)::int FROM competition.my_fpl_snapshot_tournament_row_versions WHERE season_id = ${seasonId}) AS rows,
+        (SELECT count(*)::int FROM competition.my_fpl_snapshot_aggregate_versions WHERE season_id = ${seasonId}) AS aggregates
+    `
+      )[0];
+
+    await advance(1, 'second', 1);
+    await advance(2, 'second', 1);
+    expect(await counts()).toEqual({ bodies: 1, patches: 1, rows: 1, aggregates: 1 });
+    const [patch] = await tx`
+      SELECT fields FROM competition.my_fpl_snapshot_entry_patches WHERE season_id = ${seasonId}
+    `;
+    expect(patch.fields).toEqual({ pastSeasonsCheckedAt: 'second' });
+    await tx`SET LOCAL ROLE letletme_graphql_reader`;
+    const read = async () => tx`
+      SELECT e.revision::integer, e.payload #>> '{entry,pastSeasonsCheckedAt}' AS checked,
+             e.payload #>> '{review,score}' AS score, r.payload AS row, a.payload AS aggregate
+      FROM competition.my_fpl_snapshot_entries e
+      JOIN competition.my_fpl_snapshot_tournament_rows r USING (season_id, event_id, revision, entry_id)
+      JOIN competition.my_fpl_snapshot_tournament_aggregates a USING (season_id, event_id, revision, tournament_id)
+      WHERE e.season_id = ${seasonId} AND e.event_id = ${EVENT_ID}
+      ORDER BY e.revision
+    `;
+    expect((await read()).map((row) => row.checked)).toEqual(['first', 'second', 'second']);
+    const [access] = await tx`
+      SELECT has_table_privilege(current_user, 'competition.my_fpl_snapshot_entry_versions', 'SELECT') AS raw,
+        has_table_privilege(current_user, 'competition.my_fpl_snapshot_entry_patches', 'SELECT') AS patches,
+        has_table_privilege(current_user, 'competition.my_fpl_snapshot_entries', 'UPDATE') AS writable
+    `;
+    expect(access).toEqual({ raw: false, patches: false, writable: false });
+    await tx`SET LOCAL ROLE letletme_data_writer`;
+    await tx`
+      UPDATE competition.my_fpl_snapshot_publications SET updated_at = now() - interval '25 hours'
+      WHERE season_id = ${seasonId} AND revision <= ${REVISION + 1}
+    `;
+    await tx`SET LOCAL ROLE letletme_graphql_reader`;
+    expect((await read()).map((row) => row.revision)).toEqual([REVISION + 2]);
+    await tx`SET LOCAL ROLE letletme_data_writer`;
+    await tx`
+      DELETE FROM competition.my_fpl_snapshot_publications
+      WHERE season_id = ${seasonId} AND revision <= ${REVISION + 1}
+    `;
+    expect(await counts()).toEqual({ bodies: 1, patches: 1, rows: 1, aggregates: 1 });
+    await advance(3, 'first', 1);
+    await advance(4, 'third', 2);
+    expect(await counts()).toEqual({ bodies: 2, patches: 1, rows: 2, aggregates: 2 });
+    await tx`SET LOCAL ROLE letletme_graphql_reader`;
+    expect([...(await read())]).toEqual([
+      { revision: REVISION + 2, checked: 'second', score: '1', row: {}, aggregate: { score: 1 } },
+      { revision: REVISION + 3, checked: 'first', score: '1', row: {}, aggregate: { score: 1 } },
+      {
+        revision: REVISION + 4,
+        checked: 'third',
+        score: '2',
+        row: { score: 2 },
+        aggregate: { score: 2 },
+      },
+    ]);
+    await tx`SET LOCAL ROLE letletme_data_writer`;
+    await advance(5, 'fourth', 2);
+    await advance(6, 'fourth', 2);
+    await closeRemovedMyFplRows(tx, { ...range, revision: REVISION + 6 }, [], [], []);
+    await advance(7, 'fifth', 1);
+    expect((await read()).map((row) => row.revision - REVISION)).toEqual([2, 3, 4, 5, 7]);
+    await tx`
+      DELETE FROM competition.my_fpl_snapshot_publications WHERE season_id = ${seasonId} AND NOT active
+    `;
+    expect(await counts()).toEqual({ bodies: 1, patches: 0, rows: 1, aggregates: 1 });
+    await tx`DELETE FROM competition.my_fpl_snapshot_publications WHERE season_id = ${seasonId}`;
+    expect(await counts()).toEqual({ bodies: 0, patches: 0, rows: 0, aggregates: 0 });
   });
 });

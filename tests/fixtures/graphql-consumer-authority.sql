@@ -3527,17 +3527,17 @@ WHERE season_id = 2026
   AND event_id = 1
   AND active;
 
-DELETE FROM competition.my_fpl_snapshot_entries
+DELETE FROM competition.my_fpl_snapshot_entry_versions
 WHERE season_id = 2026
   AND event_id = 1
   AND revision = (SELECT revision FROM graphql_my_fpl_revision);
 
-DELETE FROM competition.my_fpl_snapshot_tournament_rows
+DELETE FROM competition.my_fpl_snapshot_tournament_row_versions
 WHERE season_id = 2026
   AND event_id = 1
   AND revision = (SELECT revision FROM graphql_my_fpl_revision);
 
-DELETE FROM competition.my_fpl_snapshot_tournament_aggregates
+DELETE FROM competition.my_fpl_snapshot_aggregate_versions
 WHERE season_id = 2026
   AND event_id = 1
   AND revision = (SELECT revision FROM graphql_my_fpl_revision);
@@ -3728,7 +3728,7 @@ DELETE FROM competition.tournament_points_group_results
 WHERE season_id = 2026
   AND tournament_id IN (2147483000, 2147483001);
 
-INSERT INTO competition.my_fpl_snapshot_entries (
+INSERT INTO competition.my_fpl_snapshot_entry_versions (
   season_id,
   event_id,
   revision,
@@ -3816,7 +3816,7 @@ SET
   is_empty = EXCLUDED.is_empty,
   payload = EXCLUDED.payload;
 
-INSERT INTO competition.my_fpl_snapshot_tournament_rows (
+INSERT INTO competition.my_fpl_snapshot_tournament_row_versions (
   season_id,
   event_id,
   revision,
@@ -3859,7 +3859,7 @@ INSERT INTO competition.my_fpl_snapshot_tournament_rows (
 ON CONFLICT (season_id, event_id, revision, tournament_id, entry_id) DO UPDATE
 SET payload = EXCLUDED.payload;
 
-INSERT INTO competition.my_fpl_snapshot_tournament_rows (
+INSERT INTO competition.my_fpl_snapshot_tournament_row_versions (
   season_id,
   event_id,
   revision,
@@ -3883,7 +3883,7 @@ WHERE season_id = 2026
 ON CONFLICT (season_id, event_id, revision, tournament_id, entry_id) DO UPDATE
 SET payload = EXCLUDED.payload;
 
-INSERT INTO competition.my_fpl_snapshot_tournament_aggregates (
+INSERT INTO competition.my_fpl_snapshot_aggregate_versions (
   season_id,
   event_id,
   revision,
@@ -3968,7 +3968,7 @@ INSERT INTO competition.my_fpl_snapshot_tournament_aggregates (
 ON CONFLICT (season_id, event_id, revision, tournament_id) DO UPDATE
 SET payload = EXCLUDED.payload;
 
-INSERT INTO competition.my_fpl_snapshot_tournament_aggregates (
+INSERT INTO competition.my_fpl_snapshot_aggregate_versions (
   season_id,
   event_id,
   revision,

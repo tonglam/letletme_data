@@ -1746,8 +1746,10 @@ export const myFplSnapshotPublicationsInCompetition = competition.table(
     notApplicableEntryCount: integer('not_applicable_entry_count').default(0).notNull(),
     entryScopeSha256: text('entry_scope_sha256'),
     tournamentScopeSha256: text('tournament_scope_sha256'),
+    firstDataRevision: bigint('first_data_revision', { mode: 'number' }),
   },
   (table) => [
+    check('my_fpl_snapshot_publications_floor_check', sql`first_data_revision <= revision`),
     index('my_fpl_snapshot_publications_gc_idx').on(
       table.seasonId,
       table.eventId,
@@ -2014,8 +2016,8 @@ export const myFplSnapshotInvalidationOutboxInCompetition = competition.table(
   ],
 );
 
-export const myFplSnapshotEntriesInCompetition = competition.table(
-  'my_fpl_snapshot_entries',
+export const myFplSnapshotEntryVersionsInCompetition = competition.table(
+  'my_fpl_snapshot_entry_versions',
   {
     seasonId: smallint('season_id').notNull(),
     eventId: integer('event_id').notNull(),
@@ -2025,6 +2027,7 @@ export const myFplSnapshotEntriesInCompetition = competition.table(
     isEmpty: boolean('is_empty').default(false).notNull(),
     payload: jsonb().notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    untilRevision: bigint('until_revision', { mode: 'number' }),
   },
   (table) => [
     index('my_fpl_snapshot_entries_active_lookup_idx').on(
@@ -2033,15 +2036,7 @@ export const myFplSnapshotEntriesInCompetition = competition.table(
       table.entryId,
       table.revision.desc(),
     ),
-    foreignKey({
-      columns: [table.seasonId, table.eventId, table.revision],
-      foreignColumns: [
-        myFplSnapshotPublicationsInCompetition.seasonId,
-        myFplSnapshotPublicationsInCompetition.eventId,
-        myFplSnapshotPublicationsInCompetition.revision,
-      ],
-      name: 'my_fpl_snapshot_entries_publication_fk',
-    }).onDelete('cascade'),
+    check('my_fpl_snapshot_entry_versions_range_check', sql`until_revision > revision`),
     foreignKey({
       columns: [table.seasonId, table.entryId],
       foreignColumns: [entriesInCompetition.seasonId, entriesInCompetition.entryId],
@@ -2056,8 +2051,8 @@ export const myFplSnapshotEntriesInCompetition = competition.table(
   ],
 );
 
-export const myFplSnapshotTournamentRowsInCompetition = competition.table(
-  'my_fpl_snapshot_tournament_rows',
+export const myFplSnapshotTournamentRowVersionsInCompetition = competition.table(
+  'my_fpl_snapshot_tournament_row_versions',
   {
     seasonId: smallint('season_id').notNull(),
     eventId: integer('event_id').notNull(),
@@ -2066,6 +2061,7 @@ export const myFplSnapshotTournamentRowsInCompetition = competition.table(
     entryId: integer('entry_id').notNull(),
     payload: jsonb().notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    untilRevision: bigint('until_revision', { mode: 'number' }),
   },
   (table) => [
     index('my_fpl_snapshot_tournament_rows_board_idx').on(
@@ -2075,15 +2071,7 @@ export const myFplSnapshotTournamentRowsInCompetition = competition.table(
       table.revision,
       table.entryId,
     ),
-    foreignKey({
-      columns: [table.seasonId, table.eventId, table.revision],
-      foreignColumns: [
-        myFplSnapshotPublicationsInCompetition.seasonId,
-        myFplSnapshotPublicationsInCompetition.eventId,
-        myFplSnapshotPublicationsInCompetition.revision,
-      ],
-      name: 'my_fpl_snapshot_tournament_rows_publication_fk',
-    }).onDelete('cascade'),
+    check('my_fpl_snapshot_tournament_row_versions_range_check', sql`until_revision > revision`),
     foreignKey({
       columns: [table.seasonId, table.entryId],
       foreignColumns: [entriesInCompetition.seasonId, entriesInCompetition.entryId],
@@ -2105,8 +2093,8 @@ export const myFplSnapshotTournamentRowsInCompetition = competition.table(
   ],
 );
 
-export const myFplSnapshotTournamentAggregatesInCompetition = competition.table(
-  'my_fpl_snapshot_tournament_aggregates',
+export const myFplSnapshotAggregateVersionsInCompetition = competition.table(
+  'my_fpl_snapshot_aggregate_versions',
   {
     seasonId: smallint('season_id').notNull(),
     eventId: integer('event_id').notNull(),
@@ -2114,17 +2102,10 @@ export const myFplSnapshotTournamentAggregatesInCompetition = competition.table(
     tournamentId: integer('tournament_id').notNull(),
     payload: jsonb().notNull(),
     createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }).defaultNow().notNull(),
+    untilRevision: bigint('until_revision', { mode: 'number' }),
   },
   (table) => [
-    foreignKey({
-      columns: [table.seasonId, table.eventId, table.revision],
-      foreignColumns: [
-        myFplSnapshotPublicationsInCompetition.seasonId,
-        myFplSnapshotPublicationsInCompetition.eventId,
-        myFplSnapshotPublicationsInCompetition.revision,
-      ],
-      name: 'my_fpl_snapshot_tournament_aggregates_publication_fk',
-    }).onDelete('cascade'),
+    check('my_fpl_snapshot_aggregate_versions_range_check', sql`until_revision > revision`),
     foreignKey({
       columns: [table.seasonId, table.tournamentId],
       foreignColumns: [tournamentsInCompetition.seasonId, tournamentsInCompetition.tournamentId],
@@ -2140,6 +2121,102 @@ export const myFplSnapshotTournamentAggregatesInCompetition = competition.table(
     ),
   ],
 );
+
+export const myFplSnapshotEntryPatchesInCompetition = competition.table(
+  'my_fpl_snapshot_entry_patches',
+  {
+    seasonId: smallint('season_id').notNull(),
+    eventId: integer('event_id').notNull(),
+    entryId: integer('entry_id').notNull(),
+    revision: bigint('revision', { mode: 'number' }).notNull(),
+    untilRevision: bigint('until_revision', { mode: 'number' }),
+    fields: jsonb().notNull(),
+  },
+  (table) => [
+    primaryKey({
+      columns: [table.seasonId, table.eventId, table.entryId, table.revision],
+      name: 'my_fpl_snapshot_entry_patches_pkey',
+    }),
+    check('my_fpl_snapshot_entry_patches_range_check', sql`until_revision > revision`),
+    check(
+      'my_fpl_snapshot_entry_patches_fields_check',
+      sql`jsonb_typeof(fields) = 'object' AND fields <> '{}'::jsonb`,
+    ),
+  ],
+);
+
+export const myFplSnapshotEntriesInCompetition = competition
+  .view('my_fpl_snapshot_entries', {
+    seasonId: smallint('season_id'),
+    eventId: integer('event_id'),
+    revision: bigint('revision', { mode: 'number' }),
+    entryId: integer('entry_id'),
+    picksCount: integer('picks_count'),
+    isEmpty: boolean('is_empty'),
+    payload: jsonb(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }),
+  })
+  .with({ securityBarrier: true }).as(sql`
+    SELECT p.season_id, p.event_id, p.revision, v.entry_id, v.picks_count, v.is_empty,
+           CASE WHEN patch.entry_id IS NULL THEN v.payload
+                ELSE jsonb_set(v.payload, '{entry}', (v.payload -> 'entry') || patch.fields)
+           END AS payload,
+           v.created_at
+    FROM competition.my_fpl_snapshot_publications p
+    JOIN competition.my_fpl_snapshot_entry_versions v
+      ON v.season_id = p.season_id AND v.event_id = p.event_id
+     AND v.revision BETWEEN coalesce(p.first_data_revision, p.revision) AND p.revision
+     AND (v.until_revision IS NULL OR v.until_revision > p.revision)
+    LEFT JOIN competition.my_fpl_snapshot_entry_patches patch
+      ON patch.season_id = v.season_id AND patch.event_id = v.event_id AND patch.entry_id = v.entry_id
+     AND patch.revision BETWEEN v.revision AND p.revision
+     AND (patch.until_revision IS NULL OR patch.until_revision > p.revision)
+    WHERE p.active OR p.updated_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+       OR has_table_privilege(current_user, 'competition.my_fpl_snapshot_publications', 'UPDATE')
+  `);
+
+export const myFplSnapshotTournamentRowsInCompetition = competition
+  .view('my_fpl_snapshot_tournament_rows', {
+    seasonId: smallint('season_id'),
+    eventId: integer('event_id'),
+    revision: bigint('revision', { mode: 'number' }),
+    tournamentId: integer('tournament_id'),
+    entryId: integer('entry_id'),
+    payload: jsonb(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }),
+  })
+  .with({ securityBarrier: true }).as(sql`
+    SELECT p.season_id, p.event_id, p.revision, v.tournament_id, v.entry_id, v.payload,
+           v.created_at
+    FROM competition.my_fpl_snapshot_publications p
+    JOIN competition.my_fpl_snapshot_tournament_row_versions v
+      ON v.season_id = p.season_id AND v.event_id = p.event_id
+     AND v.revision BETWEEN coalesce(p.first_data_revision, p.revision) AND p.revision
+     AND (v.until_revision IS NULL OR v.until_revision > p.revision)
+    WHERE p.active OR p.updated_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+       OR has_table_privilege(current_user, 'competition.my_fpl_snapshot_publications', 'UPDATE')
+  `);
+
+export const myFplSnapshotTournamentAggregatesInCompetition = competition
+  .view('my_fpl_snapshot_tournament_aggregates', {
+    seasonId: smallint('season_id'),
+    eventId: integer('event_id'),
+    revision: bigint('revision', { mode: 'number' }),
+    tournamentId: integer('tournament_id'),
+    payload: jsonb(),
+    createdAt: timestamp('created_at', { withTimezone: true, mode: 'date' }),
+  })
+  .with({ securityBarrier: true }).as(sql`
+    SELECT p.season_id, p.event_id, p.revision, v.tournament_id, v.payload,
+           v.created_at
+    FROM competition.my_fpl_snapshot_publications p
+    JOIN competition.my_fpl_snapshot_aggregate_versions v
+      ON v.season_id = p.season_id AND v.event_id = p.event_id
+     AND v.revision BETWEEN coalesce(p.first_data_revision, p.revision) AND p.revision
+     AND (v.until_revision IS NULL OR v.until_revision > p.revision)
+    WHERE p.active OR p.updated_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+       OR has_table_privilege(current_user, 'competition.my_fpl_snapshot_publications', 'UPDATE')
+  `);
 
 /**
  * Immutable, finalized tournament-review payloads. The product-visible
