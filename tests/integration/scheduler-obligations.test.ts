@@ -239,6 +239,48 @@ describe('scheduler recovery evidence', () => {
     expect((await read())?.overdue).toBe(true);
   });
 
+  test('retention certification uses proof time even after the first cycle leaves the three-row window', async () => {
+    const sql = await getDbClient();
+    const scopeKey = '2627:event:16';
+    const policyVersion = 'active-season-v1';
+    const evidenceSchemaVersion = 'live-final-retention-v2';
+    const read = async () =>
+      (
+        await liveFinalRetentionObligationStatuses({
+          scopeKeys: [scopeKey],
+          policyVersion,
+          evidenceSchemaVersion,
+        })
+      ).get(scopeKey)!;
+    const ids = [
+      OBLIGATION_ID,
+      NEWER_OBLIGATION_ID,
+      IN_FLIGHT_OBLIGATION_ID,
+      SECOND_OLDER_OBLIGATION_ID,
+    ];
+    const first = Date.parse('2026-12-23T03:35:40.100Z');
+    for (const [index, id] of ids.entries()) {
+      const checkedAt = new Date(first + index * 86_400_000);
+      const completedAt = new Date(checkedAt.getTime() + 3085);
+      const proof = {
+        schemaVersion: evidenceSchemaVersion,
+        complete: true,
+        checkedAt: checkedAt.toISOString(),
+      };
+      await sql`INSERT INTO ops.scheduler_obligations
+        (obligation_id, job_name, scope_key, period_key, cadence, timezone, status, source,
+         due_at, generation, attempts, completed_at, evidence)
+        VALUES (${id}::uuid, 'live-final-retention', ${scopeKey}, ${'cycle-' + index},
+          'daily', 'UTC', 'succeeded', 'reconcile', ${checkedAt.toISOString()}::timestamptz, 0, 1,
+          ${completedAt.toISOString()}::timestamptz,
+          ${JSON.stringify({ retentionPolicyVersion: policyVersion, retention: proof })}::jsonb)`;
+      const status = await read();
+      expect(status.firstSucceededAt).toEqual(new Date(first));
+      expect(status.lastSucceededAt).toEqual(checkedAt);
+      expect(status.latestSuccess?.completedAt).toEqual(completedAt);
+    }
+  });
+
   test('manual retention certifies a failed row with null completion and excludes it from later targets', async () => {
     const sql = await getDbClient();
     await sql`INSERT INTO ops.scheduler_obligations

@@ -2882,10 +2882,17 @@ export async function liveFinalRetentionObligationStatuses(input: {
     periodKey: sql`period_key`,
     generation: sql`generation`,
   });
+  // The proof is observed before the worker commits its obligation. Use that
+  // same clock for the entire history, including cycles outside the row limit.
   const certificationTime = sql`CASE
     WHEN status = 'succeeded'
       AND evidence->'retention'->>'schemaVersion' = ${input.evidenceSchemaVersion}
-      AND evidence->'retention'->>'complete' = 'true' THEN completed_at
+      AND evidence->'retention'->>'complete' = 'true'
+      THEN CASE
+        WHEN evidence->'retention'->>'checkedAt' ~ ${SCHEDULER_RECOVERY_UTC_TIMESTAMP_PATTERN}
+          THEN (evidence->'retention'->>'checkedAt')::timestamptz
+        ELSE completed_at
+      END
     WHEN status IN ('failed', 'irrecoverable') AND ${recoveryIdentity}
       AND evidence->'schedulerRecovery'->'retention'->>'schemaVersion' = ${input.evidenceSchemaVersion}
       AND evidence->'schedulerRecovery'->'retention'->>'policyVersion' = ${input.policyVersion}
@@ -3039,18 +3046,13 @@ export async function liveFinalRetentionObligationStatuses(input: {
       latest,
       latestSuccess,
       firstSucceededAt:
-        [
-          schedulerStatusDate(group[0]?.firstSucceededAt ?? null),
-          ...group
-            .filter((row) => row.status === 'succeeded')
-            .map((row) => schedulerStatusDate(row.completedAt)),
-        ]
-          .filter((date): date is Date => date !== null)
-          .sort((a, b) => a.getTime() - b.getTime())[0] ?? null,
+        schedulerStatusDate(group[0]?.firstSucceededAt ?? null) ??
+        latestSuccess?.completedAt ??
+        null,
       lastSucceededAt:
-        [schedulerStatusDate(group[0]?.lastSucceededAt ?? null), latestSuccess?.completedAt ?? null]
-          .filter((date): date is Date => date !== null)
-          .sort((a, b) => b.getTime() - a.getTime())[0] ?? null,
+        schedulerStatusDate(group[0]?.lastSucceededAt ?? null) ??
+        latestSuccess?.completedAt ??
+        null,
       overdue: Boolean(
         latest && latest.dueAt.getTime() <= now && latestIsOverdueState && !waitingForDependency,
       ),
