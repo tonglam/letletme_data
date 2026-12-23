@@ -10,12 +10,14 @@ RUN apk add --no-cache libcrypto3=3.5.10-r0 libssl3=3.5.10-r0
 FROM base AS deps
 COPY bun.lock package.json tsconfig.json ./
 COPY drizzle.config.ts ./
+COPY patches/ ./patches/
 RUN bun install --frozen-lockfile
 
 # Production-only dependencies for the runtime image (devDeps never ship)
 FROM base AS prod-deps
 COPY bun.lock package.json tsconfig.json ./
 COPY drizzle.config.ts ./
+COPY patches/ ./patches/
 RUN bun install --frozen-lockfile --production
 
 # Build the application
@@ -41,6 +43,7 @@ FROM oven/bun:1.3.14@sha256:e10577f0db68676a7024391c6e5cb4b879ebd17188ab750cf100
 WORKDIR /app
 COPY bun.lock package.json tsconfig.json ./
 COPY drizzle.config.ts ./
+COPY patches/ ./patches/
 RUN bun install --frozen-lockfile
 COPY src ./src
 RUN bun build src/content/host-grok-runner.ts --compile --target=bun-linux-x64 --outfile=/out/letletme-grok-runner
